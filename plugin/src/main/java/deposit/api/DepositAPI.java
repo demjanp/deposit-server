@@ -3,6 +3,7 @@ import deposit.common.*;
 import java.util.*;
 import java.util.stream.Stream;
 import org.neo4j.procedure.*;
+import org.neo4j.values.AnyValue;
 
 /** Public catalog for single-attempt actions. Operational metadata is server managed.
  * Neo4j parses an annotated String default as literal text. The optional execution ID uses
@@ -277,7 +278,8 @@ public final class DepositAPI extends BaseAPI {
   return invokePublic(token,"deposit.exchange.uploadChunk",Arrays.asList(uploadId, member, offset, bytesBase64),operationId).map(PublicResults::data);
  }
  @Procedure(name="deposit.exchange.uploadBatch",mode=Mode.WRITE)
- public Stream<PublicResults.DataRow> exchangeUploadBatch(@Name("uploadId") String uploadId, @Name("member") String member, @Name("offset") Long offset, @Name("bytes") byte[] bytes, @Name("token") String token) {
+ public Stream<PublicResults.DataRow> exchangeUploadBatch(@Name("uploadId") String uploadId, @Name("member") String member, @Name("offset") Long offset, @Name("bytes") AnyValue bytes, @Name("token") String token) {
+  // An ANY parameter preserves the Bolt byte array through Cypher argument coercion.
   return invokePublic(token,"deposit.exchange.uploadBatch",Arrays.asList(uploadId, member, offset, bytes)).map(PublicResults::data);
  }
  @Procedure(name="deposit.exchange.finishUpload",mode=Mode.WRITE)

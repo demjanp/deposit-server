@@ -3438,7 +3438,7 @@
       },
       {
         "name": "bytes",
-        "type": "byte[]",
+        "type": "org.neo4j.values.AnyValue",
         "binding": "bytes"
       }
     ],

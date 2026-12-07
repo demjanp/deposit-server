@@ -9,6 +9,7 @@ import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.*;
 import java.util.*;
+import org.neo4j.values.storable.ByteArray;
 
 /** Staging and immutable package grants shared by export, intake and import. */
 final class ExchangePackages extends BaseService {
@@ -162,11 +163,12 @@ final class ExchangePackages extends BaseService {
     }
 
     private static byte[] batchBytes(Object payload) {
-        if(!(payload instanceof byte[] bytes))
+        if(!(payload instanceof ByteArray bytes))
             throw ExceptionHandler.fail("VALIDATION_FAILED","Exchange batch must contain bytes");
-        if(bytes.length>MAX_BATCH_BYTES)
+        if(bytes.intSize()>MAX_BATCH_BYTES)
             throw ExceptionHandler.fail("LIMIT_EXCEEDED","Exchange batch exceeds limit");
-        return bytes;
+        // The staging writer may finish after the procedure returns and needs its own array.
+        return bytes.asObjectCopy();
     }
 
     private Map<String,Object> chunk(Map<String,Object> request)throws IOException {
