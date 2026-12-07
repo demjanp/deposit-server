@@ -11,6 +11,7 @@ import java.time.ZonedDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.neo4j.dbms.api.DatabaseManagementServiceBuilderImplementation;
@@ -22,6 +23,8 @@ import org.neo4j.internal.kernel.api.security.StaticAccessMode;
 import org.neo4j.kernel.api.KernelTransaction;
 import org.neo4j.kernel.internal.GraphDatabaseAPI;
 import org.neo4j.monitoring.Monitors;
+import org.sqlite.SQLiteErrorCode;
+import org.sqlite.SQLiteException;
 
 class OperationalBootstrapTest {
     @TempDir Path directory;
@@ -75,6 +78,16 @@ class OperationalBootstrapTest {
                 return values;
             });
             assertEquals(List.of("wal", "1", "2", "1000"), settings);
+
+            var calls = new AtomicInteger();
+            var busy = new SQLiteException("Busy after connection setup", SQLiteErrorCode.SQLITE_BUSY);
+            var writeFailure = assertThrows(IllegalStateException.class,
+                () -> server.storage.operational.writeResultSegments(0, connection -> {
+                    calls.incrementAndGet();
+                    throw busy;
+                }));
+            assertSame(busy, writeFailure.getCause());
+            assertEquals(1, calls.get());
 
             var login = nativeAdministrator();
             try (var tx = database.beginTransaction(KernelTransaction.Type.EXPLICIT, login)) {

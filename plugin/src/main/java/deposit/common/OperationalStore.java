@@ -17,6 +17,8 @@ import deposit.repository.PruneRepository;
 import org.neo4j.kernel.internal.GraphDatabaseAPI;
 import org.neo4j.storageengine.api.StorageEngine;
 import org.neo4j.storageengine.api.StoreId;
+import org.sqlite.SQLiteErrorCode;
+import org.sqlite.SQLiteException;
 
 /** The private database shared by Deposit's operational repositories. */
 public final class OperationalStore implements AutoCloseable {
@@ -168,6 +170,27 @@ public final class OperationalStore implements AutoCloseable {
 
     @FunctionalInterface public interface SqlWork<T> { T run(Connection connection) throws SQLException; }
 
+    @FunctionalInterface interface ConnectionOpener { Connection open() throws SQLException; }
+
+    static Connection openWriter(ConnectionOpener opener) throws SQLException {
+        for (int attempt = 0; ; attempt++) {
+            try {
+                return opener.open();
+            } catch (SQLiteException busy) {
+                if (attempt == 2 || (busy.getResultCode().code & 0xff) != SQLiteErrorCode.SQLITE_BUSY.code)
+                    throw busy;
+                try {
+                    Thread.sleep(50L * (attempt + 1));
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    var failure = new SQLException("Operational SQLite connection retry interrupted", interrupted);
+                    failure.addSuppressed(busy);
+                    throw failure;
+                }
+            }
+        }
+    }
+
     public <T> T read(SqlWork<T> work) {
         try (var connection = connect(false)) { return work.run(connection); }
         catch (SQLException e) { throw new IllegalStateException("Cannot read Deposit operational storage", e); }
@@ -186,7 +209,8 @@ public final class OperationalStore implements AutoCloseable {
         try {
             // Reserve short-lived headroom for table/index pages, WAL and checkpoint growth.
             return admission.operationalWrite(path, Math.addExact(64 * 1024L, Math.multiplyExact(4, payloadBytes)), () -> {
-                try (var connection = connect(false)) {
+                // Retry acquisition only. A transaction or its callback must never be replayed.
+                try (var connection = openWriter(() -> connect(false))) {
                     if(resultSegments)try(var statement=connection.createStatement()) {
                         statement.execute("PRAGMA wal_autocheckpoint=16384");
                     }
