@@ -1,6 +1,7 @@
 package deposit.repository;
 
 import deposit.common.ExceptionHandler;
+import deposit.common.Json;
 import deposit.common.OperationalStore;
 import deposit.common.ResourceStorage;
 import java.sql.*;
@@ -66,6 +67,18 @@ public final class ResourceTransferStore {
 
     public Transfer transfer(String id) { return find("id",id,""); }
     public Transfer resource(String resource, String unit) { return find("resource_id",resource,unit); }
+
+    public boolean hasAnyResource(List<String> resources) {
+        return store.read(db->{
+            try(var query=db.prepareStatement("""
+                    SELECT 1 FROM resource_transfers
+                    WHERE resource_id IN (SELECT value FROM json_each(?)) LIMIT 1
+                    """)){
+                query.setString(1,Json.write(resources));
+                try(var rows=query.executeQuery()){return rows.next();}
+            }
+        });
+    }
 
     public void requireSettled(String resource,String unit) {
         boolean pending=store.read(db -> {

@@ -15,9 +15,14 @@ import org.neo4j.graphdb.Node;
 /** Temporary bounded import result collections published after settlement of the enclosing transaction. */
 final class ImportResultRepository {
     static final int MAX_ENTRY_BYTES=32*1024, TEXT_CHUNK_BYTES=16*1024, PAGE_LIMIT=256, PAGE_BYTES=512*1024;
+    private static final int MAPPING_ENTRY_BYTES="{\"key\":,\"value\":}".length();
+    private static final int CHUNK_THRESHOLD=TEXT_CHUNK_BYTES-64;
+    private static final int WRITE_BATCH_ENTRIES=8192, WRITE_BATCH_CHARS=4*1024*1024;
     private final RequestContext c;
     private final ImportResultStore results;
-    private final List<Segment> segments = new ArrayList<>(64);
+    private final List<Segment> segments = new ArrayList<>(WRITE_BATCH_ENTRIES);
+    private final Map<Map<?,?>,Map<String,Object>> writtenMappings=new IdentityHashMap<>();
+    private int segmentChars;
     ImportResultRepository(RequestContext context){c=context;results=c.server.storage.importResults;}
 
     Map<String,Object> save(String operationId,String kind,String planId,long revision,Map<String,Object> data){return save(operationId,kind,planId,revision,c.namespaceId,data);}
@@ -43,13 +48,16 @@ final class ImportResultRepository {
             String name=entry.getKey();
             boolean advertised=!name.startsWith("_");
             if(entry.getValue() instanceof Map<?,?> map){
-                saveCollection(id,UUID.randomUUID().toString(),name,"mapping",map,advertised);
+                String collection=UUID.randomUUID().toString();
+                long count=saveCollection(id,collection,name,"mapping",map,advertised);
+                writtenMappings.put(map,Json.map("type","mapping","collection",collection,"count",count));
             }else if(entry.getValue() instanceof Collection<?> values){
                 saveCollection(id,UUID.randomUUID().toString(),name,"sequence",values,advertised);
             }else metadata.put(name,entry.getValue());
         }
         if(!metadata.isEmpty())saveCollection(id,UUID.randomUUID().toString(),"metadata","mapping",metadata,true);
         flushSegments(id);
+        writtenMappings.clear();
         long published=c.server.sessionTime();
         results.complete(id,unit,Math.addExact(published,ImportResultContract.RETENTION));
         return leasedEnvelope(results.root(id,unit),published);
@@ -71,19 +79,20 @@ final class ImportResultRepository {
                 value=pair.getValue();
             }
             // Reserve space for both tagged descriptors and their enclosing mapping entry.
-            Object keyDescriptor=mapping?describe(resultId,key):null;
-            Object descriptor=describe(resultId,value);
-            Object entry=mapping?Json.map("key",keyDescriptor,"value",descriptor):descriptor;
-            if(encodedBytes(entry)>MAX_ENTRY_BYTES)throw new IllegalArgumentException("Import result entry exceeds the bounded segment size");
+            String encodedKey=mapping?Json.write(describe(resultId,key)):null;
+            String encodedValue=Json.write(describe(resultId,value));
+            int entryBytes=utf8Bytes(encodedValue)+(mapping?MAPPING_ENTRY_BYTES+utf8Bytes(encodedKey):0);
+            if(entryBytes>MAX_ENTRY_BYTES)throw new IllegalArgumentException("Import result entry exceeds the bounded segment size");
             int size=mapping?key.getBytes(StandardCharsets.UTF_8).length:-1;
-            append(resultId,id,new Entry(position++,Json.write(descriptor),
-                mapping?Json.write(keyDescriptor):null,size>=0&&size<=ImportResultContract.TEXT_BYTES?key:null,
+            append(resultId,id,new Entry(position++,encodedValue,
+                encodedKey,size>=0&&size<=ImportResultContract.TEXT_BYTES?key:null,
                 mapping?hash(key):null,size));
         }
         return position;
     }
 
     private Object describe(String resultId,Object value) {
+        if(value instanceof Map<?,?> map && writtenMappings.containsKey(map))return writtenMappings.get(map);
         String kind=value instanceof Map<?,?>?"mapping":value instanceof Collection<?>?"sequence":null;
         if(kind!=null) {
             String id=UUID.randomUUID().toString();
@@ -91,7 +100,8 @@ final class ImportResultRepository {
             return Json.map("type",kind,"collection",id,"count",count);
         }
         var scalar=Json.map("type","scalar","value",value);
-        if(value instanceof String text && encodedBytes(scalar)>TEXT_CHUNK_BYTES-64) {
+        // JSON can escape a UTF-16 code unit as six ASCII bytes. Reserve room for the scalar wrapper.
+        if(value instanceof String text && text.length()>(CHUNK_THRESHOLD-64)/6 && encodedBytes(scalar)>CHUNK_THRESHOLD) {
             byte[] bytes=text.getBytes(StandardCharsets.UTF_8);
             String id=UUID.randomUUID().toString();
             results.createCollection(resultId,id,id,"sequence",false);
@@ -116,17 +126,22 @@ final class ImportResultRepository {
         return scalar;
     }
 
-    private static int encodedBytes(Object value) {return Json.write(value).getBytes(StandardCharsets.UTF_8).length;}
+    private static int encodedBytes(Object value) {return utf8Bytes(Json.write(value));}
+    private static int utf8Bytes(String value) {return value.getBytes(StandardCharsets.UTF_8).length;}
 
     private void append(String result,String collection,Entry entry) {
         segments.add(new Segment(collection,entry));
-        if(segments.size()==64)flushSegments(result);
+        segmentChars+=entry.value().length()+chars(entry.key())+chars(entry.mapKey());
+        if(segments.size()>=WRITE_BATCH_ENTRIES||segmentChars>=WRITE_BATCH_CHARS)flushSegments(result);
     }
+
+    private static int chars(String value) {return value==null?0:value.length();}
 
     private void flushSegments(String result) {
         if(segments.isEmpty())return;
         results.append(result,segments);
         segments.clear();
+        segmentChars=0;
     }
 
     Map<String,Object> envelope(String resultId) {

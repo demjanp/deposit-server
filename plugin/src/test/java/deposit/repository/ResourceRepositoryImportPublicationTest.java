@@ -6,6 +6,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.ZonedDateTime;
 import java.util.List;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
@@ -50,6 +51,41 @@ class ResourceRepositoryImportPublicationTest {
         assertFalse(Files.exists(storage.files.root.resolve("admission").resolve(reservation.id+".json")),"startup recovery retires the uncommitted reservation after OCFL reconciliation");
         try(var input=storage.content.open(firstContent,0,firstContent.bytes())){assertEquals("0123456789",new String(input.readAllBytes(),java.nio.charset.StandardCharsets.UTF_8));}
         try(var input=storage.content.open(secondContent,0,secondContent.bytes())){assertEquals("abcdefg",new String(input.readAllBytes(),java.nio.charset.StandardCharsets.UTF_8));}
+        storage.content.assertWorkClean();
+    }
+
+    @Test void asynchronousImportWaitsForPublicationAndPropagatesFailure()throws Exception {
+        Path payload=stage("available.txt","abc");
+        String scope=UUID.randomUUID().toString(),actor=UUID.randomUUID().toString();
+        var reservation=storage.admission.acquire("import-apply",scope,null,"resource-expansion",
+            Map.of(storage.files.root,0L),Map.of());
+        List<String> ids;
+        try(var tx=database.beginTx()){
+            var timestamp=ZonedDateTime.now(java.time.ZoneOffset.UTC);
+            var core=new CoreRepository(tx,timestamp);
+            core.createRestored("User",null,actor,Map.of(),actor);
+            core.createRestored("Namespace",null,actor,Json.map("name","Async","sequence",0L,"historyMode","disabled"),scope);
+            core.setRole(actor,scope,"owner");
+            var resources=new ResourceRepository(tx,core);
+            try(var imported=resources.beginImport(scope,actor,reservation,new HashSet<>(),2)){
+                var available=new ResourceRepository.ImportedResources.Source(payload,"available.txt",
+                    "text/plain",3,ResourceFiles.checksum(payload));
+                var missing=new ResourceRepository.ImportedResources.Source(payload.resolveSibling("missing.txt"),
+                    "missing.txt","text/plain",3,available.checksum());
+                ids=imported.scheduleBatch(List.of(available,missing),timestamp);
+                assertNotNull(resources.completed(ids.getFirst()));
+                assertFalse(storage.content.exists(ids.getFirst()));
+                imported.startPublication();
+                assertThrows(java.io.IOException.class,imported::finishPublication);
+            }
+            tx.rollback();
+        }finally{storage.admission.close(reservation);}
+        try(var tx=database.beginTx()){
+            var resources=new ResourceRepository(tx,new CoreRepository(tx,ZonedDateTime.now()));
+            for(String id:ids)assertNull(resources.completed(id));
+        }
+        assertTrue(storage.content.exists(ids.getFirst()));
+        assertFalse(storage.content.exists(ids.getLast()));
         storage.content.assertWorkClean();
     }
 

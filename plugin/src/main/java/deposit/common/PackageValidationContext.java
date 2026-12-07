@@ -1,14 +1,13 @@
 package deposit.common;
 
 import java.io.*;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
 
 /** Owns staged archive JSON and all semantic spill indexes until callback completion. */
 final class PackageValidationContext implements AutoCloseable {
     final Path directory;
-    final PackageWorkspace workspace;
+    PackageWorkspace workspace;
     private final Runnable checkpoint;
     final ExportRecords.StorageBudget budget;
     private RuntimeException checkpointFailure;
@@ -69,7 +68,24 @@ final class PackageValidationContext implements AutoCloseable {
     }
 
     Map<String,Object> parse(Path file)throws IOException {
-        return workspace==null?Json.read(Files.readString(file,StandardCharsets.UTF_8)):workspace.parse(file);
+        if(workspace!=null)return workspace.parse(file);
+        try(var raw=Files.newInputStream(file);
+            var input=new FilterInputStream(raw) {
+                @Override public int read(byte[] bytes,int offset,int size)throws IOException {
+                    checkpoint();
+                    return super.read(bytes,offset,size);
+                }
+            }) {
+            return Json.readPackage(input);
+        }
+    }
+
+    void spillIfNeeded(Collection<Path> files)throws IOException {
+        long bytes=0;
+        for(Path file:files)bytes=Math.addExact(bytes,Files.size(file));
+        var runtime=Runtime.getRuntime();
+        long available=runtime.maxMemory()-(runtime.totalMemory()-runtime.freeMemory());
+        if(bytes>available/6)workspace=new PackageWorkspace(directory,this::workspaceCheckpoint,budget);
     }
     private void removeDirectory()throws IOException {
         try(var paths=Files.walk(directory)){

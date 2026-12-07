@@ -82,7 +82,7 @@ public final class ExchangeService extends BaseService {
                 }
                 if(!canonical)return completeSnapshot(manifest,graph,history,whole);
                 var projection=history?assembly.historyBundle(true,graph):null;
-                finalizeResources(graph,projection==null?Set.of():projection.resourceIds());
+                finalizeResources(graph,projection==null?Set.of():projection.resourceIds(),false);
                 return publishPackage(manifest,graph,projection==null?null:projection.history());
             });
         }
@@ -98,12 +98,13 @@ public final class ExchangeService extends BaseService {
         return data;
     }
 
-    private void finalizeResources(Map<String,Object> graph,Set<String> historicalIds){
+    private void finalizeResources(Map<String,Object> graph,Set<String> historicalIds,boolean verifyPayload){
         Set<String> ids=Collections.newSetFromMap(records.<Boolean>index());ids.addAll(historicalIds);
         for(Object row:(List<?>)graph.get("resources"))ids.add((String)ValueCodec.map(row).get("id"));
         
         for(String id:ids){Node node=resources.resource(c.namespaceId,id);if(node==null)c.fail("RESOURCE_CORRUPT","Required historical resource is missing");
-            resources.lock(id);ResourceStorage.Content verified=resources.verifyCompleted(node);
+            resources.lock(id);
+            ResourceStorage.Content verified=verifyPayload?resources.verifyCompleted(node):resources.completedContent(node);
             stage("final-resources",PortableImportRecords.resource(id,(String)node.getProperty("filename"),verified.bytes(),(String)node.getProperty("mediaType"),verified.checksum()));}
         graph.put("resources",records.list("final-resources"));
     }
@@ -112,7 +113,7 @@ public final class ExchangeService extends BaseService {
         if(whole&&!includeHistory&&"persistent".equals(manifest.get("historyMode")))
             manifest.put("historyMode","disabled");
         var projection=includeHistory?assembly.historyBundle(whole,graph):null;
-        finalizeResources(graph,projection==null?Set.of():projection.resourceIds());manifest.put("includeHistory",includeHistory);
+        finalizeResources(graph,projection==null?Set.of():projection.resourceIds(),true);manifest.put("includeHistory",includeHistory);
         var result=Json.map("manifest",manifest,"graph",graph,"history",projection==null?null:projection.history());
         var bytes=new ByteArrayOutputStream();long[] count={0};
         try{Json.write(new OutputStream(){public void write(int value)throws IOException{if(++count[0]>1_048_576)throw new IOException("Inline snapshot requires staging");bytes.write(value);}public void write(byte[] value,int offset,int length)throws IOException{count[0]+=length;if(count[0]>1_048_576)throw new IOException("Inline snapshot requires staging");bytes.write(value,offset,length);}},result);return Json.read(bytes.toString(java.nio.charset.StandardCharsets.UTF_8));}
@@ -120,20 +121,20 @@ public final class ExchangeService extends BaseService {
     }
     private Map<String,Object> publishPackage(Map<String,Object> snapshot,Map<String,Object> graphs,Map<String,Object> historyData){
         try{
-            var hashes=records.<Boolean>index();
-            Path blobDirectory=Files.createTempDirectory(exportWorkspace,"resource-content-");
+            var sources=records.<String>index();
             for(Object raw:(List<?>)graphs.get("resources")){
-                c.state.kernel.assertOpen();String resourceId=(String)ValueCodec.map(raw).get("id");Node resource=resources.resource(c.namespaceId,resourceId);ResourceStorage.Content verified=resources.verifyCompleted(resource);
-                if(hashes.put(verified.checksum(),true)!=null)continue;
-                Path blob=blobDirectory.resolve(verified.checksum());c.server.storage.admission.grow(admission,Map.of(resources.files.root,verified.bytes()));try(InputStream in=resources.storage.open(verified,0,verified.bytes());OutputStream out=Files.newOutputStream(blob,StandardOpenOption.CREATE_NEW)){byte[] buffer=new byte[65536];int n;while((n=in.read(buffer))!=-1){c.state.kernel.assertOpen();out.write(buffer,0,n);}}c.server.storage.admission.materialized(admission,resources.files.root,verified.bytes());
-                if(Files.size(blob)!=verified.bytes()||!verified.checksum().equals(ResourceFiles.checksum(blob)))c.fail("RESOURCE_CORRUPT","Source resource changed during export");
+                c.state.kernel.assertOpen();String resourceId=(String)ValueCodec.map(raw).get("id");Node resource=resources.resource(c.namespaceId,resourceId);
+                ResourceStorage.Content verified=resources.completedContent(resource);
+                if(sources.containsKey(verified.checksum()))continue;
+                sources.put(verified.checksum(),resources.storage.archiveSource(verified).toString());
+
             }
             Map<String,Path> blobs=new AbstractMap<>() {
                 @Override public Set<Entry<String,Path>> entrySet() {
                     return new AbstractSet<>() {
-                        public int size(){return hashes.size();}
+                        public int size(){return sources.size();}
                         public Iterator<Entry<String,Path>> iterator() {
-                            return hashes.keySet().stream().<Entry<String,Path>>map(hash->Map.entry(hash,blobDirectory.resolve(hash))).iterator();
+                            return sources.entrySet().stream().<Entry<String,Path>>map(entry->Map.entry(entry.getKey(),Path.of(entry.getValue()))).iterator();
                         }
                     };
                 }
@@ -141,7 +142,8 @@ public final class ExchangeService extends BaseService {
             var packages=new ExchangePackages(c);
             var output=packages.createExport();
             ExchangePackageCodec.write(packages.archive(output),snapshot,graphs,historyData,blobs,exportBudget,()->c.state.kernel.assertOpen());
-            var reference=packages.publish(output,ExchangePackages.SOURCE,historyData!=null,exportBudget);
+            var reference=packages.publish(output,ExchangePackages.SOURCE,
+                historyData!=null,exportBudget);
             if(repo.sequence(c.namespaceId)!=c.revision)c.fail("REVISION_CONFLICT","Source revision changed during export finalization");
             reference.remove("memberCount");
             return reference;
@@ -172,10 +174,22 @@ public final class ExchangeService extends BaseService {
         }
     }
     private final class AdmissionBudget implements ExportRecords.StorageBudget {
-        private static final long BLOCK=64L*1024,SETTLE=64L*1024;
+        private static final long BLOCK=ExchangeBudget.BLOCK;
         private long outstanding,pending;
-        public void reserve(long bytes)throws IOException{if(bytes<0)throw new IOException("Negative export staging size");if(outstanding<bytes){long addition=Math.max(BLOCK,bytes-outstanding);c.server.storage.admission.grow(admission,Map.of(resources.files.root,addition));outstanding=Math.addExact(outstanding,addition);}}
-        public void materialized(long bytes)throws IOException{if(bytes<0||bytes>outstanding)throw new IOException("Export staging write exceeded its reservation");outstanding-=bytes;pending=Math.addExact(pending,bytes);if(pending>=SETTLE)settle();}
+        public void reserve(long bytes)throws IOException {
+            if(bytes<0)throw new IOException("Negative export staging size");
+            if(outstanding>=bytes)return;
+            settle();
+            long addition=Math.max(BLOCK,bytes-outstanding);
+            try {
+                c.server.storage.admission.grow(admission,Map.of(resources.files.root,addition));
+            } catch(StorageAdmission.StoragePressureException pressure) {
+                addition=bytes-outstanding;
+                c.server.storage.admission.grow(admission,Map.of(resources.files.root,addition));
+            }
+            outstanding=Math.addExact(outstanding,addition);
+        }
+        public void materialized(long bytes)throws IOException{if(bytes<0||bytes>outstanding)throw new IOException("Export staging write exceeded its reservation");outstanding-=bytes;pending=Math.addExact(pending,bytes);if(pending>=BLOCK)settle();}
         private void settle()throws IOException{if(pending>0){c.server.storage.admission.materialized(admission,resources.files.root,pending);pending=0;}}
         void finish()throws IOException{settle();}
     }

@@ -11,9 +11,6 @@ public final class ProcedureCatalog {
   SPECS.put("deposit.exchange.uploadChunk",new Spec("exchangeUpload",true,List.of("uploadId","member","offset","bytesBase64")));
   SPECS.put("deposit.exchange.finishUpload",new Spec("exchangeUpload",true,List.of("uploadId")));
   SPECS.put("deposit.exchange.abortUpload",new Spec("exchangeUpload",true,List.of("uploadId")));
-  SPECS.put("deposit.exchange.inspect",new Spec("server",false,List.of("packageId","grant")));
-  SPECS.put("deposit.exchange.memberPage",new Spec("server",false,List.of("packageId","grant","leaseId","cursor","limit")));
-  SPECS.put("deposit.exchange.graphPage",new Spec("server",false,List.of("packageId","grant","leaseId","collection","cursor","limit")));
   SPECS.put("deposit.exchange.readChunk",new Spec("server",false,List.of("packageId","grant","leaseId","member","offset","length")));
   SPECS.put("deposit.exchange.discard",new Spec("server",false,List.of("packageId","grant")));
   SPECS.put("deposit.create.class",new Spec("namespace",true,List.of("name","+")));
@@ -46,7 +43,7 @@ public final class ProcedureCatalog {
   SPECS.put("deposit.get.objectsByPatternPage",new Spec("namespace",false,List.of("pattern","values","rules","+")));
   SPECS.put("deposit.get.data",new Spec("operational",true,List.of("rootIds","+")));
   SPECS.put("deposit.get.namespaceData",new Spec("operational",true,List.of("+")));
-  SPECS.put("deposit.import.analyze",new Spec("operational",true,List.of("source","rules")));
+  SPECS.put("deposit.import.exchange",new Spec("namespace",true,List.of("source","rules")));
   SPECS.put("deposit.get.importPlan",new Spec("namespace",false,List.of("planId")));
   SPECS.put("deposit.get.importPlanMetadata",new Spec("namespace",false,List.of("planId")));
   SPECS.put("deposit.get.importResult",new Spec("server",false,List.of("resultId")));

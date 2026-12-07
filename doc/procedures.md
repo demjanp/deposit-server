@@ -864,9 +864,9 @@ CALL deposit.get.userToolPage(null, {pageSize: 20}, $token) YIELD data RETURN da
 
 ## Import
 
-Analysis checks the import before applying graph changes. A successful analysis without conflicts supplies a `planId`. Use `deposit.get.importPlanMetadata` to inspect its state and `deposit.get.importPlan` for the analysis details. If there are conflicts, inspect the conflict results and resolve them before analyzing again. When a response supplies a `resultId`, use `deposit.get.importResult` for collection metadata and a lease, then `deposit.get.importResultPage` or `deposit.get.importResultEntry` to read the details. Apply a ready plan on the connection that created it.
+Tabular and Pattern-form analysis checks the import before applying graph changes. A successful analysis without conflicts supplies a `planId`. Use `deposit.get.importPlanMetadata` to inspect its state and `deposit.get.importPlan` for the analysis details. If there are conflicts, inspect the conflict results and resolve them before analyzing again. When a response supplies a `resultId`, use `deposit.get.importResult` for collection metadata and a lease, then `deposit.get.importResultPage` or `deposit.get.importResultEntry` to read the details. Apply a ready plan on the connection that created it.
 
-`deposit.import.analyze`, `deposit.import.rows`, and `deposit.import.dataByPattern` accept these rules:
+`deposit.import.exchange`, `deposit.import.rows`, and `deposit.import.dataByPattern` accept these rules:
 
 | Rule | Meaning |
 | --- | --- |
@@ -874,18 +874,18 @@ Analysis checks the import before applying graph changes. A successful analysis 
 | `matchEmpty` | A Boolean, defaulting to `false`. When enabled, empty Descriptor values can participate in matching. Applicable Pattern roles control matching through their own `matchEmpty` setting. Blank tabular cells remain excluded from matching. |
 | `rootId` | For `deposit.import.dataByPattern` only. Bind the Pattern's root to an existing Object UUID in the active Namespace. The Pattern must have one root connected to every role, and the root must belong to the expected Class and allow reuse. |
 
-### deposit.import.analyze
+### deposit.import.exchange
 
 
 Inputs: source (Map<String,Object>), rules (Map<String,Object>), token (String), operationId (optional UUIDv7 string, default null).
-Analyze a canonical Exchange package without changing the receiving Namespace.
+Apply a staged Exchange package to the active Namespace in one transaction. The response includes the applied revision and creation counts.
 The active Namespace requires editor access. Obtain `packageId` and `grant`
 from `deposit.exchange.export` in the source Namespace or from
 `deposit.exchange.finishUpload` after intake in the receiving Scope. A full
-export with persistent history requires source owner access. Run analysis in the receiving Namespace.
+export with persistent history requires source owner access. Run the import in the receiving Namespace.
 
 ```cypher
-CALL deposit.import.analyze({packageId: $packageId, grant: $grant}, {}, $token)
+CALL deposit.import.exchange({packageId: $packageId, grant: $grant}, {}, $token)
   YIELD data RETURN data;
 ```
 
@@ -1434,9 +1434,6 @@ Each procedure returns a `data` map. Export and each upload step have their own 
 | `deposit.exchange.uploadChunk` | `uploadId, member, offset, bytesBase64, token, operationId = null` | Upload a member's Base64-encoded bytes at the given offset. |
 | `deposit.exchange.finishUpload` | `uploadId, token, operationId = null` | Finalize the upload and obtain the staged package. |
 | `deposit.exchange.abortUpload` | `uploadId, token, operationId = null` | Abort the upload. |
-| `deposit.exchange.inspect` | `packageId, grant, token` | Read package metadata and obtain a lease. |
-| `deposit.exchange.memberPage` | `packageId, grant, leaseId, cursor, limit, token` | Page through package members. |
-| `deposit.exchange.graphPage` | `packageId, grant, leaseId, collection, cursor, limit, token` | Page through a graph collection. |
 | `deposit.exchange.readChunk` | `packageId, grant, leaseId, member, offset, length, token` | Read a byte range from a member. |
 | `deposit.exchange.discard` | `packageId, grant, token` | Discard a staged package. |
 
@@ -1453,14 +1450,11 @@ Use the receiving Namespace UUID as the upload `scope` for an import into that N
 
 ### Transfer a ZIP and import into an existing Namespace
 
-Run each tracked call in its own transaction. In Cypher Shell, set the parameters for each step from the preceding results using `:param`. With the source Namespace active, export it and use the returned `packageId` and `grant` to obtain a read lease:
+Run each tracked call in its own transaction. In Cypher Shell, set the parameters for each step from the preceding results using `:param`. With the source Namespace active, export it and retain the returned `packageId`, `grant`, and byte count.
 
 ```cypher
 CALL deposit.exchange.export(null, {}, $sourceToken) YIELD data
-RETURN data.packageId, data.grant, data.bytes, data.sha256;
-
-CALL deposit.exchange.inspect($sourcePackageId, $sourceGrant, $sourceToken) YIELD data
-RETURN data.leaseId;
+RETURN data.packageId, data.grant, data.bytes;
 ```
 
 On the receiving server, log in, select the receiving Namespace, and open a ZIP upload. Keep this receiving connection for the upload and subsequent import.
@@ -1470,11 +1464,11 @@ CALL deposit.exchange.beginUpload($receivingNamespaceId, 'zip', {}, $receivingTo
 RETURN data.uploadId;
 ```
 
-Start `$offset` at `0`. Repeat the two calls below in their respective connections until the upload's `nextOffset` reaches the exported byte count. Pass each returned `bytesBase64` string directly as `$chunk` and use `nextOffset` as the next `$offset`. The example requests 64 KiB per read, and the final chunk may be shorter.
+Start `$offset` at `0` and `$leaseId` at `null`. The first read returns `leaseId`, `leaseExpiresAt`, and the total member size in `bytes` along with the chunk. Reuse that lease for subsequent reads. Repeat the two calls below in their respective connections until the upload's `nextOffset` reaches the exported byte count. Pass each returned `bytesBase64` string directly as `$chunk` and use `nextOffset` as the next `$offset`. The example requests 64 KiB per read, and the final chunk may be shorter.
 
 ```cypher
 CALL deposit.exchange.readChunk($sourcePackageId, $sourceGrant, $leaseId, 'package', $offset, 65536, $sourceToken)
-YIELD data RETURN data.bytesBase64;
+YIELD data RETURN data.bytesBase64, data.leaseId;
 ```
 
 ```cypher
@@ -1482,18 +1476,16 @@ CALL deposit.exchange.uploadChunk($uploadId, 'package', $offset, $chunk, $receiv
 YIELD data RETURN data.nextOffset;
 ```
 
-If the read lease expires while the source package is still available, call `inspect` again for a fresh lease and resume at the last confirmed offset. Use `abortUpload` to discard an unfinished upload.
+If the lease expires while the source package is still available, request a new lease with a read at offset `0` and resume at the last confirmed offset. To read a known resource separately, use its `resources/<sha256>` member name instead of `package`. Use `abortUpload` to discard an unfinished upload.
 
-On the receiving connection, finish the upload and use the receiving `packageId` and `grant` to analyze the import. Inspect the analysis and apply the ready `planId` on that connection. The plan is bound to the receiving Namespace revision, so analyze again if the revision has changed.
+On the receiving connection, finish the upload and use the receiving `packageId` and `grant` to apply the package to the receiving Namespace.
 
 ```cypher
 CALL deposit.exchange.finishUpload($uploadId, $receivingToken) YIELD data
 RETURN data.packageId, data.grant;
 
-CALL deposit.import.analyze({packageId: $receivedPackageId, grant: $receivedGrant}, {}, $receivingToken)
+CALL deposit.import.exchange({packageId: $receivedPackageId, grant: $receivedGrant}, {}, $receivingToken)
 YIELD data RETURN data;
-
-CALL deposit.import.apply($planId, $receivingToken) YIELD data RETURN data;
 ```
 
 For a clone into a new Namespace, finish a `server`-scoped upload and pass the returned `packageId` and `grant` to `deposit.import.cloneNamespace`. Cloning requires a whole-Namespace package whose Namespace name is available on the receiving server. The actor becomes its owner.

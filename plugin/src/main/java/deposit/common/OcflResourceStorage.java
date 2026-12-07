@@ -12,6 +12,8 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
 import java.security.MessageDigest;
 import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** The only application class that interprets OCFL inventories and physical layout. */
 public final class OcflResourceStorage implements ResourceStorage {
@@ -39,7 +41,7 @@ public final class OcflResourceStorage implements ResourceStorage {
             opened=new OcflRepositoryBuilder()
                 .defaultLayoutConfig(new HashedNTupleLayoutConfig().setDigestAlgorithm(DigestAlgorithmRegistry.sha256).setTupleSize(3).setNumberOfTuples(3).setShortObjectRoot(false))
                 .ocflConfig(new OcflConfig().setOcflVersion(OcflVersion.OCFL_1_1).setDefaultDigestAlgorithm(DigestAlgorithmRegistry.sha256))
-                .storage(s->s.fileSystem(this.root)).workDir(this.work).inventoryCache(null).verifyStaging(true).build();
+                .storage(s->s.fileSystem(this.root)).workDir(this.work).inventoryCache(null).verifyStaging(false).build();
             checkLayout();owner=acquired;repository=opened;
         }catch(Exception e){if(opened!=null)opened.close();if(acquired!=null)acquired.release();ownerChannel.close();throw new IOException("Cannot initialize OCFL storage",e);}
     }
@@ -86,16 +88,56 @@ public final class OcflResourceStorage implements ResourceStorage {
     }
     @Override public boolean exists(String resourceId)throws IOException{return Files.exists(objectRoot(resourceId),LinkOption.NOFOLLOW_LINKS);}
     @Override public synchronized void publish(Content content,Path stagedFile)throws IOException {
+        publish(content,stagedFile,true);
+    }
+    @Override public synchronized void publishImported(Content content,Path stagedFile)throws IOException {
+        publish(content,stagedFile,false);
+    }
+    @Override public synchronized void publishImportedBatch(List<ImportFile> files,Runnable checkpoint)throws IOException {
+        int workers=Math.min(4,Runtime.getRuntime().availableProcessors());
+        if(files.size()<workers||workers==1){
+            for(var file:files){
+                checkpoint.run();
+                publish(file.content(),file.source(),false);
+            }
+            return;
+        }
+        var stop=new AtomicBoolean();
+        try(var pool=new ForkJoinPool(workers)){
+            var writing=pool.submit(()->files.parallelStream().forEach(file->{
+                if(stop.get())return;
+                try{publish(file.content(),file.source(),false);}
+                catch(IOException failure){stop.set(true);throw new UncheckedIOException(failure);}
+            }));
+            try{
+                for(;;){
+                    checkpoint.run();
+                    try{writing.get(100,TimeUnit.MILLISECONDS);return;}
+                    catch(TimeoutException pending){}
+                }
+            }catch(ExecutionException failure){
+                if(failure.getCause() instanceof UncheckedIOException io)throw io.getCause();
+                throw new IOException("OCFL publication batch failed",failure.getCause());
+            }catch(InterruptedException interrupted){
+                Thread.currentThread().interrupt();
+                throw new InterruptedIOException("OCFL publication cancelled");
+            }finally{stop.set(true);}
+        }
+    }
+    private void publish(Content content,Path stagedFile,boolean verifyAndFlush)throws IOException {
         metadata(content);
-        if(exists(content.resourceId())){verify(content);return;}
+        if(exists(content.resourceId())){
+            if(!verifyAndFlush)throw new IOException("Fresh resource identity already exists");
+            verify(content);return;
+        }
         if(stagedFile==null)throw new IOException("Missing publication source");checkEntry(stagedFile);
-        if(!Files.isRegularFile(stagedFile,LinkOption.NOFOLLOW_LINKS)||Files.size(stagedFile)!=content.bytes()||!ResourceFiles.checksum(stagedFile).equals(content.checksum()))throw new IOException("Invalid publication source");
+        if(!Files.isRegularFile(stagedFile,LinkOption.NOFOLLOW_LINKS)||Files.size(stagedFile)!=content.bytes()
+            ||verifyAndFlush&&!ResourceFiles.checksum(stagedFile).equals(content.checksum()))throw new IOException("Invalid publication source");
         try {
             // Deposit holds the resource lock through graph completion; there is one root owner.
             // updateObject is used only to CREATE v1 with a controlled logical name, never to update.
             repository.updateObject(ObjectVersionId.head(content.resourceId()),new VersionInfo().setMessage("Deposit immutable resource"),u->u.addPath(stagedFile,content.storedFilename()));
-            forceTree(objectRoot(content.resourceId()));
-            verify(content);
+            if(verifyAndFlush){forceTree(objectRoot(content.resourceId()));verify(content);}
         }catch(IOException e){throw e;}catch(RuntimeException e){throw new IOException("OCFL publication failed",e);}
     }
     @Override public synchronized void assertWorkClean()throws IOException {
@@ -118,6 +160,19 @@ public final class OcflResourceStorage implements ResourceStorage {
         verify(content);if(length==0)return new ByteArrayInputStream(new byte[0]);
         try{return repository.getObject(ObjectVersionId.version(content.resourceId(),"v1")).getFile(content.storedFilename()).getRange(offset,offset+length-1);}
         catch(RuntimeException e){throw new IOException("OCFL read failed",e);}
+    }
+
+    @Override public Path archiveSource(Content content)throws IOException {
+        metadata(content);
+        var object=profile(content.resourceId());
+        if(!object.containsFile(content.storedFilename()))throw new IOException("OCFL payload name differs");
+        var file=object.getFile(content.storedFilename());
+        if(!content.checksum().equals(file.getFixity().get(DigestAlgorithmRegistry.sha256)))
+            throw new IOException("OCFL payload inventory checksum differs");
+        Path path=root.resolve(file.getStorageRelativePath()).normalize();
+        if(!path.startsWith(objectRoot(content.resourceId())))throw new IOException("Invalid OCFL payload path");
+        payloadStamp(path,content.bytes());
+        return path;
     }
 
     @Override public byte[] readChunk(Content content,long offset,int length)throws IOException {

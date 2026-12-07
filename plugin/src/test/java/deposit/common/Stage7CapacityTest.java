@@ -37,7 +37,6 @@ class Stage7CapacityTest {
     private ServerContext server;
     private String previousConfig,namespace,actor,token;
     private OperationAttemptTest.Connection execution;
-    private long measuredPageNanos,measuredPageCalls,measuredPageEntries;
     private long measuredObjectLookupNanos,measuredObjectLookupCount;
     private Path timingProgress;
 
@@ -62,7 +61,7 @@ class Stage7CapacityTest {
         System.out.println("STAGE7 archive="+archive+" entries="+entries+" resourceMembers="+MEMBERS+" actualResourceBytes="+(MEMBERS*4L)+" archiveBytes="+Files.size(archive)+" completeMembershipHeap="+COMPLETE_MEMBERSHIP_HEAP+" budgetMinutes="+COMPLETE_MEMBERSHIP_BUDGET_MINUTES);
     }
 
-    @Test void publicAtomicImportPagesAboveSixteenMiB() throws Exception {
+    @Test void publicAtomicExchangeImportAtScale() throws Exception {
         int count = Integer.getInteger("deposit.capacity.objects", 16 * 1024 * 1024 / (3 * 72) + 1);
         initTimingProgress("atomic-import-start objects=" + count);
         startServer();
@@ -81,46 +80,20 @@ class Stage7CapacityTest {
         writeArchive(root, archive, manifest(source));
 
         var packageSource = publishPackage(archive);
-        var analysis = capacityAction("deposit.import.analyze", List.of(
-            packageSource, Json.map("alwaysCreate", List.of("Specimen"))
-        ), OperationAttemptTest.operationId(server.sessionTime()));
-        assertEquals("PLAN_READY", analysis.get("state"));
-        assertEquals(count, collectionCount(analysis, "objectMappings"));
-        timingProgress("atomic-analysis-complete objects=" + count);
-
         String operation = OperationAttemptTest.operationId(server.sessionTime());
-        var applied = capacityAction("deposit.import.apply", List.of(analysis.get("planId")), operation);
-        String result = (String) applied.get("resultId");
+        var applied = capacityAction("deposit.import.exchange", List.of(
+            packageSource, Json.map("alwaysCreate", List.of("Specimen"))
+        ), operation);
+        assertEquals((long)count,applied.get("createdObjects"));
+        assertFalse(applied.containsKey("resultId"));
         var status = capacityCall("deposit.get.operation", List.of(operation, namespace), null);
-        assertEquals("COMMITTED", status.get("state"));
-        assertEquals(result, ValueCodec.map(status.get("result")).get("resultId"));
-        try (var tx = database.beginTx()) {
-            assertEquals(count + 1L, countNodes(tx, "Object"));
-            assertEquals(2L, countNodes(tx, "DResource"));
+        assertEquals("COMMITTED",status.get("state"));
+        assertFalse(ValueCodec.map(status.get("result")).containsKey("resultId"));
+        try(var tx=database.beginTx()){
+            assertEquals(count+1L,countNodes(tx,"Object"));
+            assertEquals(2L,countNodes(tx,"DResource"));
         }
-        timingProgress("atomic-apply-committed result=" + result);
-
-        long decoded = 0;
-        var nested = new HashMap<String, String>();
-        for (var row : mapping(result, "identityMappings")) {
-            nested.put(scalar(row.get("key")), collection(row.get("value")));
-        }
-        for (String kind : List.of("Object", "Descriptor", "Membership")) {
-            long rows = 0;
-            for (var row : mapping(result, nested.get(kind))) {
-                String sourceId = UUID.fromString(scalar(row.get("key"))).toString();
-                String targetId = UUID.fromString(scalar(row.get("value"))).toString();
-                decoded += sourceId.length() + targetId.length();
-                rows++;
-            }
-            assertEquals("Descriptor".equals(kind) ? count + 1L : count, rows);
-        }
-        assertTrue(measuredPageCalls > 3);
-        assertTrue(decoded >= 72L * (3L * count + 1));
-        if (System.getProperty("deposit.capacity.objects") == null) assertTrue(decoded > 16L * 1024 * 1024);
-        System.out.println("Stage 6 capacity objects=" + count + " archiveBytes=" + Files.size(archive)
-            + " decodedIdentityBytes=" + decoded + " pages=" + measuredPageCalls + " state=" + status.get("state")
-            + " operationId=" + operation + " resultId=" + result);
+        timingProgress("atomic-apply-committed operation="+operation);
     }
 
     private Map<String,Object> capacityAction(String procedure, List<Object> arguments, String operation) {
@@ -149,7 +122,9 @@ class Stage7CapacityTest {
                     phase[0]=System.nanoTime();var files=PackageArchiveIO.read(archive,context,null);
                     phase[1]=System.nanoTime();var packageManifest=context.parse(files.jsonFiles().get("manifest.json"));
                     var graph=context.parse(files.jsonFiles().get("graph.json"));
-                    phase[2]=System.nanoTime();PackageArchiveIO.validateManifest(packageManifest,files.hashes(),files.sizes());
+                    phase[2]=System.nanoTime();PackageArchiveIO.validateManifest(packageManifest,files.sizes());
+                    packageManifest=new java.util.LinkedHashMap<>(packageManifest);
+                    packageManifest.put("files",PackageArchiveIO.memberMetadata(files.sizes()));
                     phase[3]=System.nanoTime();PackageGraphValidator.validate(graph,files.paths(),packageManifest,context);
                     phase[4]=System.nanoTime();
                     assertEquals(count,((List<?>)graph.get("objects")).size());
@@ -195,43 +170,18 @@ class Stage7CapacityTest {
         assertEquals((long)objectCount,summary.counts().get("objects"));assertEquals((long)objectCount,summary.counts().get("memberships"));
         timingProgress("package-built objects="+objectCount+" archiveBytes="+Files.size(archive));
         var packageSource=publishPackage(archive);timingProgress("package-published reference="+packageSource.get("packageId"));
-        UUID analyzeOperation=UUID.randomUUID();
-        Map<String,Object> analysis=call("deposit.import.analyze",analyzeOperation,args("source",packageSource,"rules",Json.map("alwaysCreate",List.of("Specimen"))));
-        String planId=(String)analysis.get("planId");assertEquals(0L,collectionCount(analysis,"conflicts"));assertEquals((long)objectCount,collectionCount(analysis,"objectMappings"));
-        timingProgress("analysis-ready objects="+objectCount);
-        UUID applyOperation=UUID.randomUUID();Map<String,Object> applied=call("deposit.import.apply",applyOperation,args("planId",planId));
-        String result=(String)applied.get("resultId");assertTrue(collectionCount(applied,"mapping")>objectCount);
-        timingProgress("apply-complete objects="+objectCount+" result="+result);
-        assertEquals(withoutLease(applied),withoutLease(call("deposit.get.importResult",null,args("resultId",result))));
-        measuredPageNanos=measuredPageCalls=measuredPageEntries=0;
-        measuredObjectLookupNanos=measuredObjectLookupCount=0;
-        long readbackStarted=System.nanoTime(),rows=0;
-        Map<String,String> nested=new HashMap<>();
-        for(var row:mapping(result,"identityMappings"))nested.put(scalar(row.get("key")),collection(row.get("value")));
-        assertTrue(nested.keySet().containsAll(Set.of("Object","Descriptor","Membership")),"public import returns additional mapping categories: "+nested.keySet());
-        for(String kind:List.of("Object","Descriptor","Membership")){
-            long count=0;int expected=kind.equals("Descriptor")?objectCount+1:objectCount;
-            for(var row:mapping(result,nested.get(kind))){
-                String target=scalar(row.get("value"));assertNotNull(target);
-                if(kind.equals("Object"))assertObjectExists(target);
-                count++;rows++;
-            }
-            assertEquals((long)expected,count,kind+" result mapping rows");
-        }
-        long readbackMs=TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-readbackStarted);
-        assertEquals(3L*objectCount+1,rows);assertEquals((long)objectCount,measuredObjectLookupCount);
-        assertTrue(measuredPageCalls>1);assertEquals(rows+nested.size(),measuredPageEntries);
-        timingProgress("readback-complete rows="+rows+" objectChecks="+measuredObjectLookupCount+" pageRequests="+measuredPageCalls);
+        UUID operation=UUID.randomUUID();
+        long started=System.nanoTime();
+        var applied=call("deposit.import.exchange",operation,
+            args("source",packageSource,"rules",Json.map("alwaysCreate",List.of("Specimen"))));
+        assertEquals((long)objectCount,applied.get("createdObjects"));
+        assertFalse(applied.containsKey("resultId"));
+        long importMs=TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-started);
         long validationMs=assertRealCheckpointedValidation(archive,objectCount);
-        System.out.println("STAGE7 A14PhaseTiming objects="+objectCount+" mappingRows="+rows+
-            " readbackMs="+readbackMs+" pageRequests="+measuredPageCalls+
-            " pageEntries="+measuredPageEntries+" pageRequestMs="+TimeUnit.NANOSECONDS.toMillis(measuredPageNanos)+
-            " objectChecks="+measuredObjectLookupCount+" objectLookupMs="+TimeUnit.NANOSECONDS.toMillis(measuredObjectLookupNanos)+
-            " validationMs="+validationMs+" archiveBytes="+Files.size(archive));
-        timingProgress("fixture-complete objects="+objectCount+" validationMs="+validationMs);
+        timingProgress("fixture-complete objects="+objectCount+" importMs="+importMs+" validationMs="+validationMs);
     }
 
-    @Test void measureA14AnalysisAndApplyAtRepresentativeScale()throws Exception {
+    @Test void measureA14ExchangeImportAtRepresentativeScale()throws Exception {
         int objectCount=TIMING_OBJECTS;
         initTimingProgress("analysis-apply-fixture-start objects="+objectCount);
         startServer();prepareReceivingNamespace();String source=UUID.randomUUID().toString();
@@ -246,31 +196,16 @@ class Stage7CapacityTest {
         var packageSource=publishPackage(archive);
         timingProgress("analysis-apply-package-published objects="+objectCount);
 
-        UUID analyzeOperation=UUID.randomUUID();
-        long analysisStarted=System.nanoTime();
-        Map<String,Object> analysis=call("deposit.import.analyze",analyzeOperation,
+        UUID operation=UUID.randomUUID();
+        long started=System.nanoTime();
+        var applied=call("deposit.import.exchange",operation,
             args("source",packageSource,"rules",Json.map("alwaysCreate",List.of("Specimen"))));
-        long analysisNanos=System.nanoTime()-analysisStarted;
-        String planId=(String)analysis.get("planId");
-        assertNotNull(planId);assertEquals(0L,collectionCount(analysis,"conflicts"));
-        assertEquals((long)objectCount,collectionCount(analysis,"objectMappings"));
-        timingProgress("analysis-complete objects="+objectCount+" analysisMs="+TimeUnit.NANOSECONDS.toMillis(analysisNanos));
-
-        UUID applyOperation=UUID.randomUUID();
-        long applyStarted=System.nanoTime();
-        Map<String,Object> applied=call("deposit.import.apply",applyOperation,args("planId",planId));
-        long applyNanos=System.nanoTime()-applyStarted;
-        String result=(String)applied.get("resultId");
-        assertNotNull(result);assertTrue(collectionCount(applied,"mapping")>objectCount);
-        timingProgress("successful-apply-complete objects="+objectCount+" applyMs="+TimeUnit.NANOSECONDS.toMillis(applyNanos)+" result="+result);
-        System.out.println("STAGE7 A14AnalysisApplyTiming objects="+objectCount+
-            " analysisMs="+TimeUnit.NANOSECONDS.toMillis(analysisNanos)+
-            " applyMs="+TimeUnit.NANOSECONDS.toMillis(applyNanos)+
-            " mappingCount="+collectionCount(applied,"mapping")+" resultId="+result+
-            " archiveBytes="+Files.size(archive));
+        assertEquals((long)objectCount,applied.get("createdObjects"));
+        timingProgress("successful-apply-complete objects="+objectCount+" importMs="+
+            TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-started));
     }
 
-    @Test void measureA14RollbackReplayAndEnvelopeAtRepresentativeScale()throws Exception {
+    @Test void measureA14RollbackAndRecoveryAtRepresentativeScale()throws Exception {
         int objectCount=Integer.getInteger("deposit.stage7.timing.objects",TIMING_OBJECTS);
         initTimingProgress("rollback-replay-fixture-start objects="+objectCount);
         startServer();prepareReceivingNamespace();String preexistingObject=onlyObjectId();String source=UUID.randomUUID().toString();
@@ -284,15 +219,7 @@ class Stage7CapacityTest {
         timingProgress("rollback-replay-package-ready objects="+objectCount+" archiveBytes="+Files.size(archive));
         var packageSource=publishPackage(archive);
         timingProgress("rollback-replay-package-published objects="+objectCount);
-        UUID analyzeOperation=UUID.randomUUID();long analysisStarted=System.nanoTime();
-        Map<String,Object> analysis=call("deposit.import.analyze",analyzeOperation,
-            args("source",packageSource,"rules",Json.map("alwaysCreate",List.of("Specimen"))));
-        long analysisMs=TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-analysisStarted);
-        String planId=(String)analysis.get("planId");
-        assertNotNull(planId);assertEquals(0L,collectionCount(analysis,"conflicts"));
-        assertEquals((long)objectCount,collectionCount(analysis,"objectMappings"));
-        timingProgress("rollback-replay-analysis-complete objects="+objectCount+" analysisMs="+analysisMs);
-        System.out.println("STAGE7 A14ApplySubphaseTiming objects="+objectCount+" analysisMs="+analysisMs);
+        var request=args("source",packageSource,"rules",Json.map("alwaysCreate",List.of("Specimen")));
 
         Set<String> storageBefore=storageIds();UUID operation=UUID.randomUUID();
         var observer=ServerContext.class.getDeclaredMethod("storageObserverForTesting",java.util.function.Consumer.class);
@@ -300,12 +227,12 @@ class Stage7CapacityTest {
         var once=new AtomicBoolean();
         observer.invoke(server,(java.util.function.Consumer<String>)point->{if("history-before-receipt".equals(point)&&once.compareAndSet(false,true))throw induced;});
         long rollbackStarted=System.nanoTime();IllegalStateException actual;
-        try{actual=assertThrows(IllegalStateException.class,()->call("deposit.import.apply",operation,args("planId",planId)));}
+        try{actual=assertThrows(IllegalStateException.class,()->call("deposit.import.exchange",operation,request));}
         finally{observer.invoke(server,(java.util.function.Consumer<String>)point->{});}
         long rollbackNanos=System.nanoTime()-rollbackStarted;
         assertSame(induced,actual);assertTrue(once.get(),"the induced failure point must be reached exactly once");
         timingProgress("induced-rollback-complete objects="+objectCount+" rollbackMs="+TimeUnit.NANOSECONDS.toMillis(rollbackNanos));
-        assertRolledBack(operation,planId,preexistingObject);
+        assertRolledBack(operation,preexistingObject);
         Set<String> retained=admissions(operation);assertFalse(retained.isEmpty(),"failed apply publication remains admission-owned");
         assertEquals(Set.of("import-apply","import-write"),admissionKinds(operation));
         Set<String> added=storageIds();added.removeAll(storageBefore);assertEquals(1,added.size());
@@ -314,38 +241,13 @@ class Stage7CapacityTest {
         assertEquals(retained,admissions(operation),"runtime reconciliation preserves uncertain publication ownership");
         timingProgress("induced-rollback-verified objects="+objectCount);
 
-        var replacement=call("deposit.import.analyze",UUID.randomUUID(),
-            args("source",packageSource,"rules",Json.map("alwaysCreate",List.of("Specimen"))));
         UUID replacementOperation=UUID.randomUUID();
-        long applyStarted=System.nanoTime();String priorTimingEnabled=System.getProperty("deposit.stage7.import.timing.enabled");
-        System.setProperty("deposit.stage7.import.timing.enabled","true");Map<String,Object> applied;
-        try{applied=call("deposit.import.apply",replacementOperation,args("planId",replacement.get("planId")));}
-        finally{if(priorTimingEnabled==null)System.clearProperty("deposit.stage7.import.timing.enabled");else System.setProperty("deposit.stage7.import.timing.enabled",priorTimingEnabled);}
-        long applyNanos=System.nanoTime()-applyStarted;
-        String result=(String)applied.get("resultId");assertNotNull(result);
-        assertTrue(collectionCount(applied,"mapping")>objectCount);
-        timingProgress("rollback-recovery-apply-complete objects="+objectCount+" applyMs="+TimeUnit.NANOSECONDS.toMillis(applyNanos));
-
-        long replayStarted=System.nanoTime();
-        Map<String,Object> replay=call("deposit.get.importResult",null,args("resultId",applied.get("resultId")));
-        long replayNanos=System.nanoTime()-replayStarted;
-        assertEquals(withoutLease(applied),withoutLease(replay),"result inspection returns the original committed result");
-        assertTrue(admissions(replacementOperation).isEmpty(),"committed apply releases both secondary reservations");
-        timingProgress("committed-inspection-complete objects="+objectCount+" replayMs="+TimeUnit.NANOSECONDS.toMillis(replayNanos));
-
-        long envelopeStarted=System.nanoTime();
-        Map<String,Object> envelope=call("deposit.get.importResult",null,args("resultId",result));
-        long envelopeNanos=System.nanoTime()-envelopeStarted;
-        assertEquals(withoutLease(applied),withoutLease(envelope),"public result-envelope retrieval returns the committed receipt");
+        var applied=call("deposit.import.exchange",replacementOperation,request);
+        assertEquals((long)objectCount,applied.get("createdObjects"));
+        assertFalse(applied.containsKey("resultId"));
+        assertTrue(admissions(replacementOperation).isEmpty(),"committed apply releases secondary reservations");
         assertTrue(server.storage.content.exists(retainedResource),"retained rollback bytes survive successful recovery");
-        timingProgress("result-envelope-retrieved objects="+objectCount+" retrievalMs="+TimeUnit.NANOSECONDS.toMillis(envelopeNanos));
-        System.out.println("STAGE7 A14RollbackReplayTiming objects="+objectCount+
-            " rollbackMs="+TimeUnit.NANOSECONDS.toMillis(rollbackNanos)+
-            " recoveryApplyMs="+TimeUnit.NANOSECONDS.toMillis(applyNanos)+
-            " replayMs="+TimeUnit.NANOSECONDS.toMillis(replayNanos)+
-            " envelopeRetrievalMs="+TimeUnit.NANOSECONDS.toMillis(envelopeNanos)+
-            " mappingCount="+collectionCount(applied,"mapping")+" resultId="+result+
-            " archiveBytes="+Files.size(archive));
+        timingProgress("rollback-recovery-apply-complete objects="+objectCount);
     }
 
     /** Focused fixture proof for the corrected namespace-scoped object verification: the committed record
@@ -409,7 +311,7 @@ class Stage7CapacityTest {
     private Map<String,Object> call(String procedure,UUID operation,Map<String,Object> request)throws Exception {try(var tx=database.beginTx()){
         var envelope=new LinkedHashMap<String,Object>();envelope.put("token",token);if(operation!=null)envelope.put("operationId",operation.toString());var context=new RequestContext(tx,envelope);context.publicCall=true;context.procedure=procedure;context.request=request;var actions=new deposit.service.SessionActionService(context);actions.begin(procedure,ProcedureCatalog.spec(procedure).bindings().stream().map(request::get).collect(java.util.stream.Collectors.toList()));var row=(DataRow)new deposit.service.ProcedureService(context).execute().findFirst().orElseThrow();actions.observe();tx.commit();return row.data;
     }}
-    private void assertRolledBack(UUID operation,String planId,String preexistingObject)throws Exception{try(var tx=database.beginTx()){assertNull(server.storage.operations.findReceipt(actor,namespace,operation.toString(),null));assertFalse(hasResult(operation.toString()));assertEquals("ready",server.storage.importPlans.plan(planId).state());assertEquals(1L,countNodes(tx,"Object"),"only the pre-existing receiving Object must remain after induced apply rollback");assertEquals(preexistingObject,uniqueObjectId(),"induced failure must not duplicate or replace the pre-existing receiving Object");assertEquals(1L,countNodes(tx,"DResource"),"the original scientific record remains");assertNotNull(tx.findNode(Label.label("DResource"),"id",id("old-resource",0)),"the original pre-existing DResource identity must remain");tx.rollback();}}
+    private void assertRolledBack(UUID operation,String preexistingObject)throws Exception{try(var tx=database.beginTx()){assertNull(server.storage.operations.findReceipt(actor,namespace,operation.toString(),null));assertFalse(hasResult(operation.toString()));assertEquals(1L,countNodes(tx,"Object"),"only the pre-existing receiving Object must remain after induced apply rollback");assertEquals(preexistingObject,uniqueObjectId(),"induced failure must not duplicate or replace the pre-existing receiving Object");assertEquals(1L,countNodes(tx,"DResource"),"the original scientific record remains");assertNotNull(tx.findNode(Label.label("DResource"),"id",id("old-resource",0)),"the original pre-existing DResource identity must remain");tx.rollback();}}
     private String onlyObjectId()throws Exception {try(var tx=database.beginTx()){try(var nodes=tx.findNodes(Label.label("Object"))){assertTrue(nodes.hasNext());String id=CoreRepository.id(nodes.next());assertFalse(nodes.hasNext());tx.rollback();return id;}}}
     private String uniqueObjectId()throws Exception {try(var tx=database.beginTx()){try(var nodes=tx.findNodes(Label.label("Object"))){assertTrue(nodes.hasNext());String id=CoreRepository.id(nodes.next());assertFalse(nodes.hasNext());return id;}finally{tx.rollback();}}}
     private String onlyPreexistingObjectAfterImport(String previous)throws Exception {try(var tx=database.beginTx()){int seen=0;String remaining=null;try(var nodes=tx.findNodes(Label.label("Object"))){while(nodes.hasNext()){String id=CoreRepository.id(nodes.next());if(id.equals(previous)){remaining=id;seen++;}}}assertEquals(1,seen,"exact pre-existing receiving Object identity must remain");tx.rollback();return remaining;}}
@@ -428,30 +330,6 @@ class Stage7CapacityTest {
             }
         });
     }
-    private static Map<String,Object> withoutLease(Map<String,Object> envelope) {
-        var result=new LinkedHashMap<>(envelope);
-        result.remove("leaseId");
-        result.remove("leaseExpiresAt");
-        return result;
-    }
-    private record MappingPage(List<?> entries,Map<String,Object> cursor,int total){}
-    private MappingPage page(String result,Object lease,String collection,Map<String,Object> cursor)throws Exception {
-        long started=System.nanoTime();
-        try{
-            Map<String,Object> page=call("deposit.get.importResultPage",null,args("resultId",result,"leaseId",lease,"collection",collection,"cursor",cursor,"limit",128L));
-            List<?> entries=(List<?>)page.get("entries");measuredPageCalls++;measuredPageEntries+=entries.size();
-            if(timingProgress!=null&&measuredPageCalls%8==0)timingProgress("mapping-pages requests="+measuredPageCalls+" entries="+measuredPageEntries);
-            return new MappingPage(entries,page.get("nextCursor")==null?null:ValueCodec.map(page.get("nextCursor")),cursor==null?0:((Number)cursor.get("position")).intValue());
-        }finally{measuredPageNanos+=System.nanoTime()-started;}
-    }
-    private Iterable<Map<String,Object>> mapping(String result,String collection)throws Exception {Object lease=call("deposit.get.importResult",null,args("resultId",result)).get("leaseId");MappingPage first=page(result,lease,collection,null);return ()->new Iterator<>(){
-        MappingPage nextPage=first;List<?> batch=List.of();int index;
-        private boolean fill(){if(index<batch.size())return true;if(nextPage==null)return false;try{batch=nextPage.entries;nextPage=nextPage.cursor==null?null:page(result,lease,collection,nextPage.cursor);index=0;return !batch.isEmpty();}catch(Exception failure){throw new UncheckedIOException(new IOException(failure));}}
-        public boolean hasNext(){return fill();}public Map<String,Object> next(){if(!fill())throw new NoSuchElementException();return ValueCodec.map(batch.get(index++));}
-    };}
-    private Object metadata(Map<String,Object> envelope,String name)throws Exception {for(var row:mapping((String)envelope.get("resultId"),"metadata"))if(name.equals(scalar(row.get("key"))))return ValueCodec.map(row.get("value")).get("value");throw new AssertionError("Missing metadata "+name);}
-    private static String scalar(Object descriptor){return (String)ValueCodec.map(descriptor).get("value");}private static String collection(Object descriptor){return (String)ValueCodec.map(descriptor).get("collection");}
-    private static long collectionCount(Map<String,Object> envelope,String name){Object descriptor=ValueCodec.map(envelope.get("collections")).get(name);return descriptor==null?0:((Number)ValueCodec.map(descriptor).get("count")).longValue();}
     private Set<String> storageIds() throws Exception {var ids=new HashSet<String>();for(var content:server.storage.content.discover())ids.add(content.resourceId());return ids;}
     private Set<String> admissions(UUID operation)throws Exception {var ids=new TreeSet<String>();try(var paths=Files.list(server.storage.files.root.resolve("admission"))){for(Path path:paths.filter(Files::isRegularFile).toList())if(Files.readString(path).contains(operation.toString()))ids.add(path.getFileName().toString());}return ids;}
     private Set<String> admissionKinds(UUID operation)throws Exception {var kinds=new TreeSet<String>();try(var paths=Files.list(server.storage.files.root.resolve("admission"))){for(Path path:paths.filter(Files::isRegularFile).toList()){var row=Json.read(Files.readString(path));if(operation.toString().equals(row.get("operationId")))kinds.add((String)row.get("ownerKind"));}}return kinds;}

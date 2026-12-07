@@ -19,7 +19,7 @@ public final class ImportService extends ActionService {
 
     public Map<String,Object> execute(String procedure,Map<String,Object> request){
         return switch(procedure){
-            case "deposit.import.analyze"->analyze(request);
+            case "deposit.import.exchange"->importExchange(request);
             case "deposit.get.importPlan","deposit.get.importPlanMetadata"->getPlan(request,procedure.endsWith("Metadata"));
             case "deposit.get.importResult"->importResults.envelope(RequestContext.uuid(request.get("resultId")));
             case "deposit.get.importResultPage"->importResults.page(request);
@@ -101,32 +101,36 @@ public final class ImportService extends ActionService {
         resources.lock(resourceId);Node resource=resources.resource(c.namespaceId,resourceId);if(resource==null)c.fail("NOT_FOUND","Form resource not found");if(!resources.accessible(resource,c.actorId,effectiveRole(c.namespaceId),false))c.fail("FORBIDDEN","Form resource access required");var content=resources.verifyCompleted(resource);Path copy=stagedPath("staging/imports/form-content-"+UUID.randomUUID());try(InputStream input=resources.storage.open(content,0,content.bytes())){Files.copy(input,copy);}catch(IOException|RuntimeException failure){try{Files.deleteIfExists(copy);}catch(IOException cleanup){failure.addSuppressed(cleanup);}throw failure;}return new ImportFormExpansion.FormResource(copy,resourceId,(String)resource.getProperty("filename"),(String)resource.getProperty("mediaType"),content.bytes(),content.checksum());
     }
 
-    private Map<String,Object> analyze(Map<String,Object> request){
-        fields(request,"source","rules");Map<String,Object> rules=request.get("rules")==null?Map.of():ValueCodec.map(request.get("rules"));
-        validateRules(rules);c.operational=false;c.expectedRevision=repo.sequence(c.namespaceId);final Path[] retained={null};final StorageAdmission.Reservation[] retainedAdmission={null};
-        try{
-            Outcome outcome=action("deposit.import.analyze",request,false,"editor",()->{
-                Map<String,Object> src=ValueCodec.map(request.get("source"));
-                ExchangePackages.source(src);
-                String packageId=RequestContext.uuid(src.get("packageId"));
-                String id=UUID.randomUUID().toString();
-                String grant=string(src.get("grant"));
-                AuthorizedPackage input=exchangeInput(packageId,grant,c.namespaceId);
-                StagedPackage copied=copyExchangePackage(input,packageId,id);
-                Path staged=copied.path();retained[0]=staged;retainedAdmission[0]=copied.reservation();
-                String relative=c.server.storage.files.root.relativize(staged).toString().replace('\\','/');long now=resources.now();long targetRevision=c.revision;String rulesJson=Json.write(rules);
-                Map<String,Object> result=withVerifiedPackage(staged,input.identity(),input.content(),false,c.state.kernel::assertOpen,pkg->{Object scope=pkg.manifest().get("scope");if(!"namespace".equals(scope)&&!"subgraph".equals(scope))throw ExceptionHandler.fail("VALIDATION_FAILED","Import source must be a complete Namespace or subgraph snapshot");return analyzeSnapshot(pkg,rules,summary->{
-                    if(!((Collection<?>)summary.get("conflicts")).isEmpty()){
-                        Map<String,Object> diagnostic=importResults.save(c.operationId,"analysis",null,targetRevision,Json.map("conflicts",summary.get("conflicts")));
-                        discardStagingAfterCommit(staged,copied.reservation());return diagnostic;
-                    }
-                    Map<String,Object> saved=importResults.save(c.operationId,"analysis",id,targetRevision,summary);savePlan(id,packageId,grant,null,relative,copied.reservation().id,input.identity(),targetRevision,now,rulesJson,saved);retainStagingUntilCommit(staged,copied.reservation());return saved;
-                });});
-                return new Change(new Outcome(null,null,result),false);
-            });
-            retained[0]=null;retainedAdmission[0]=null;return outcome.data();
-        }catch(UncheckedIOException e){throw ExceptionHandler.fail("RESOURCE_CORRUPT","Unable to stage or validate import package");}
-        finally{if(retained[0]!=null){try{Files.deleteIfExists(retained[0]);}catch(IOException ignored){}if(retainedAdmission[0]!=null)closeAdmission(retainedAdmission[0]);}}
+    private Map<String,Object> importExchange(Map<String,Object> request) {
+        fields(request,"source","rules");
+        Map<String,Object> rules=request.get("rules")==null?Map.of():ValueCodec.map(request.get("rules"));
+        validateRules(rules);
+        c.operational=false;
+        c.historyKind="import";
+        return action("deposit.import.exchange",request,false,"editor",()->{
+            var source=ExchangePackages.source(request.get("source"));
+            var input=exchangeInput(RequestContext.uuid(source.get("packageId")),string(source.get("grant")),c.namespaceId);
+            return withImportPackage(input,pkg->analyzeSnapshot(pkg,rules,summary->{
+                if(!((Collection<?>)summary.get("conflicts")).isEmpty())
+                    c.fail("IMPORT_CONFLICT","The source and receiving Namespace have conflicting data");
+                var applied=applySnapshot(pkg,rules,summary,input.path(),input.content());
+                var receipt=new LinkedHashMap<String,Object>();
+                receipt.put("state","APPLIED");
+                receipt.put("revision",Math.addExact(c.revision,1));
+                for(String count:List.of("createdClasses","createdObjects","createdResources","createdRelationships"))
+                    receipt.put(count,applied.get(count));
+                return new Change(new Outcome(null,null,receipt),true);
+            }));
+        }).data();
+    }
+
+    private <T> T withImportPackage(AuthorizedPackage input,java.util.function.Function<ExchangePackageCodec.PackageData,T> action) {
+        try(var budget=new ExchangeBudget(c,"import-package-read")) {
+            if(Files.size(input.path())!=input.identity().bytes())throw new IOException("Staged Exchange length differs");
+            return ExchangePackageCodec.withImportPackage(input.path(),budget,c.state.kernel::assertOpen,action);
+        } catch(IOException failure) {
+            throw ExceptionHandler.fail("VALIDATION_FAILED","Unable to read or validate the import package");
+        }
     }
 
     private Map<String,Object> getPlan(Map<String,Object> request,boolean metadataOnly) {
@@ -197,7 +201,11 @@ public final class ImportService extends ActionService {
         long validationStarted=System.nanoTime();Map<String,Object> result=withVerifiedPackage(path,identity,packageContent,false,c.state.kernel::assertOpen,pkg->{
             recordStage7ApplyTiming("package-validation",validationStarted);
             try(var indexes=scratch()){
-                Map<String,Object> resolved=Json.map("classMap",importResults.mappingView(resultId,"classMap"),"objectMappings",importResults.mappingView(resultId,"objectMappings"),"conflicts",List.of());
+                Map<String,Object> summary=importResults.mappingView(resultId,"summary");
+                Map<String,Object> objectMappings=Long.valueOf(0).equals(summary.get("reuseObjects"))
+                    ? Map.of() : importResults.mappingView(resultId,"objectMappings");
+                Map<String,Object> resolved=Json.map("classMap",importResults.mappingView(resultId,"classMap"),
+                    "objectMappings",objectMappings,"conflicts",List.of());
                 long materializationStarted=System.nanoTime();Map<String,Object> applied=applySnapshot(pkg,rules,resolved,path,packageContent);
                 recordStage7ApplyTiming("graph-materialization",materializationStarted);
                 long rowMappingStarted=System.nanoTime();
@@ -223,25 +231,28 @@ public final class ImportService extends ActionService {
     }
 
     private Map<String,Object> cloneNamespace(Map<String,Object> request){
-        fields(request,"source");Map<String,Object> source=ValueCodec.map(request.get("source"));
+        fields(request,"source");var source=new LinkedHashMap<>(ValueCodec.map(request.get("source")));
+        Object suppliedName=source.remove("name");
         ExchangePackages.source(source);
         String id=RequestContext.uuid(source.get("packageId"));
         return action("deposit.import.cloneNamespace",request,true,"viewer",()->{
             AuthorizedPackage input=exchangeInput(id,string(source.get("grant")),"server");
             Path path=input.path();
-            return withVerifiedPackage(path,input.identity(),input.content(),true,()->{c.state.kernel.assertOpen();c.server.storagePoint("clone-validation");},pkg->{
+            return withImportPackage(input,pkg->{
                 Map<String,Object> manifest=pkg.manifest();if(!"namespace".equals(manifest.get("scope")))c.fail("VALIDATION_FAILED","Namespace cloning requires a full-Namespace package");
-                if(repo.find("Namespace","name",manifest.get("name"))!=null)c.fail("DUPLICATE","Namespace name already exists");
-                Node ns=repo.create("Namespace",null,c.actorId,Json.map("name",manifest.get("name"),"description",manifest.get("description"),"historyMode",manifest.get("historyMode"),"sequence",0L));String nsId=CoreRepository.id(ns);repo.setRole(c.actorId,nsId,"owner");
+                String name=suppliedName!=null?BaseService.name(suppliedName):manifest.get("name") instanceof String legacyName?legacyName:(String)manifest.get("sourceNamespaceId");
+                String historyMode=pkg.history()!=null?"persistent":manifest.get("historyMode") instanceof String legacyMode?legacyMode:"disabled";
+                if(repo.find("Namespace","name",name)!=null)c.fail("DUPLICATE","Namespace name already exists");
+                Node ns=repo.create("Namespace",null,c.actorId,Json.map("name",name,"description",manifest.get("description"),"historyMode",historyMode,"sequence",0L));String nsId=CoreRepository.id(ns);repo.setRole(c.actorId,nsId,"owner");
                 Map<String,Object> result=new ImportSnapshotMaterializer(c,repo,resources).materialize(pkg,path,nsId,Map.of(),Map.of(),input.content());
-                if("persistent".equals(manifest.get("historyMode"))){
+                if(pkg.history()!=null){
                     @SuppressWarnings("unchecked") Map<String,String> resourceMap=(Map<String,String>)result.get("resourceMapping");
                     Map<String,Object> identityMappings=ValueCodec.map(result.get("identityMappings"));
                     new HistoryCloneService(c,nsId,identityMappings,resourceMap).importHistory(pkg.history());
                     ns.setProperty("sequence",((Number)manifest.get("exportedRevision")).longValue());
                 }
-                else if("transient".equals(manifest.get("historyMode")))new HistoryRepository(c.tx,repo).baseline(nsId,c.actorId,0,c.server.runId,c.timestamp);
-                result.put("namespaceId",nsId);result.put("name",manifest.get("name"));
+                else if("transient".equals(historyMode))new HistoryRepository(c.tx,repo).baseline(nsId,c.actorId,0,c.server.runId,c.timestamp);
+                result.put("namespaceId",nsId);result.put("name",name);
                 // Public identity maps paged by entity kind; scalar metadata
                 // remains one receipt-owned mapping rather than mixed kinds.
                 var clonedMappings=ValueCodec.map(result.get("identityMappings"));
@@ -275,7 +286,7 @@ public final class ImportService extends ActionService {
                           ExchangePackageCodec.ArchiveIdentity identity,long targetRevision,long now,String rules,
                           Map<String,Object> result) {
         var plan=new Plan(id,c.namespaceId,c.actorId,packageId,grant,table,stagingPath,admission,
-            identity.bytes(),identity.sha256(),targetRevision,now,(long)result.get("expiresAt"),
+            identity.bytes(),Objects.toString(identity.sha256(),""),targetRevision,now,(long)result.get("expiresAt"),
             "ready",rules,(String)result.get("resultId"),c.state.operationClaimed);
         UploadBinding.bindStaging(c,id);
         plans.save(plan,planUnit());
@@ -334,38 +345,7 @@ public final class ImportService extends ActionService {
         catch(IOException failure){throw new UncheckedIOException(failure);}
     }
 
-    private StagedPackage copyExchangePackage(AuthorizedPackage input,String id,String planId) {
-        long size=input.identity().bytes();
-        String relative="staging/imports/"+UUID.randomUUID()+".zip";
-        Path path=stagedPath(relative);
-        StorageAdmission.Reservation reservation=null;
-        try {
-            reservation=c.server.storage.admission.acquire("import-plan",planId,c.operationId,"import-package-copy",
-                Map.of(resources.files.root,size),Json.map("phase","package-copy","actorId",c.actorId,"packageId",id,
-                    "receiptScope",c.namespaceId,"stagingPath",relative,"expectedBytes",size));
-            Files.createDirectories(path.getParent());
-            try(var in=Files.newInputStream(input.path(),LinkOption.NOFOLLOW_LINKS);var out=Files.newOutputStream(path,StandardOpenOption.CREATE_NEW)) {
-                byte[] bytes=new byte[64*1024];
-                long remaining=size;
-                for(int count;(count=in.read(bytes))!=-1;){
-                    c.state.kernel.assertOpen();
-                    if(count>remaining)throw new IOException("Exchange package length changed");
-                    out.write(bytes,0,count);
-                    remaining-=count;
-                }
-                if(remaining!=0)throw new IOException("Exchange package length changed");
-            }
-            c.server.storage.admission.materialized(reservation,resources.files.root,size);
-            return new StagedPackage(path,reservation);
-        } catch(IOException|RuntimeException failure) {
-            deleteStaging(path);
-            if(reservation!=null)closeAdmission(reservation);
-            if(failure instanceof IOException io)throw new UncheckedIOException(io);
-            throw (RuntimeException)failure;
-        }
-    }
     private record AuthorizedPackage(Path path,Path content,ExchangePackageCodec.ArchiveIdentity identity){}
-    private record StagedPackage(Path path,StorageAdmission.Reservation reservation){}
     private <T> T withValidatedPackage(Path path,java.util.function.Function<ExchangePackageCodec.PackageData,T> action) {
         try {
             return ExchangePackageCodec.withValidatedPackage(path,c.state.kernel::assertOpen,action);

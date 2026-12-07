@@ -2,11 +2,18 @@ package deposit.common;
 
 import java.io.*;
 import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Validates category identities, references, scientific values and Pattern compatibility. */
 final class PackageGraphValidator {
     private PackageGraphValidator() {}
     static void validate(Map<String,Object> graph,Set<String> paths,Map<String,Object> manifest,PackageValidationContext context)throws IOException {
+        validate(graph,paths,manifest,context,false);
+    }
+
+    static void validate(Map<String,Object> graph,Set<String> paths,Map<String,Object> manifest,
+            PackageValidationContext context,boolean adaptive)throws IOException {
         PackageWorkspace workspace=context.workspace;
         if(!graph.keySet().equals(Set.of("classes","objects","descriptors","geometries","memberships","relationships","classRelationships","patterns","userTools","resources")))throw new IOException("Unknown or missing graph categories");
         for(String kind:List.of("classes","objects","descriptors","geometries","memberships","relationships","classRelationships","patterns","userTools","resources"))if(!(graph.get(kind) instanceof List<?>))throw new IOException("Missing graph list: "+kind);
@@ -21,8 +28,36 @@ final class PackageGraphValidator {
         Map<String,String> declaredTypes=workspace==null?new HashMap<>():workspace.map();
         Set<String> declarationIds=workspace==null?new HashSet<>():workspace.set();Set<String> declarationNames=workspace==null?new HashSet<>():workspace.set();for(var clazz:classes.values()){declarationNames.clear();if(!(clazz.get("name") instanceof String)||!(clazz.get("descriptors") instanceof List<?> declarations))throw new IOException("Class declaration list is missing");Set<String> names=declarationNames;for(Object raw:declarations){var declaration=ValueCodec.map(raw);validateRecordFields("ClassDescriptor",declaration);validatePortableShape("ClassDescriptor",declaration);if(!"ClassDescriptor".equals(declaration.get("kind"))||!Objects.equals(declaration.get("classId"),clazz.get("id"))||!Objects.equals(declaration.get("namespaceId"),manifest.get("sourceNamespaceId")))throw new IOException("Invalid Class declaration identity/owner");try{String id=(String)declaration.get("id");PackageIdentity.canonical(id);if(!declarationIds.add(id))throw new IllegalArgumentException();}catch(RuntimeException e){throw new IOException("Invalid or duplicate declaration UUID",e);}if(!(declaration.get("name") instanceof String name)||!names.add(name))throw new IOException("Duplicate or invalid Class declaration");ValueCodec.type(declaration.get("type"));declaredTypes.put(clazz.get("id")+"\u0000"+name,(String)declaration.get("type"));}}
         Set<String> descriptorNames=workspace==null?new HashSet<>():workspace.set();
-        Set<String> descriptorGeometry=workspace==null?new HashSet<>():workspace.set();for(var d:descriptors.values()){if(!d.containsKey("value"))throw new IOException("Descriptor value is absent");if(!objects.containsKey(d.get("objectId")))throw new IOException("Descriptor owner is missing");Object value=d.get("value");if(!descriptorNames.add(d.get("objectId")+"\u0000"+d.get("name")))throw new IOException("Duplicate Descriptor field");String classId=memberships.get(d.get("objectId"));String declaredType=declaredTypes.get(classId+"\u0000"+d.get("name"));if("DResource".equals(declaredType)&&value!=null&&!resources.containsKey(ValueCodec.map(value).get("resourceId")))throw new IOException("Descriptor resource is missing");if(declaredType==null)throw new IOException("Descriptor declaration is missing");PackageValueCodec.validateValue(declaredType,value,workspace!=null,0);if("DGeometry".equals(declaredType)&&value!=null&&!(d.get("geometryId") instanceof String))throw new IOException("Geometry identity is missing");if((!"DGeometry".equals(declaredType)||value==null)&&d.get("geometryId")!=null)throw new IOException("Unexpected geometry identity");if(d.get("geometryId") instanceof String geometryId){Map<String,Object> g=geometries.get(geometryId);if(g==null||!Objects.equals(g.get("descriptorId"),d.get("id"))||!descriptorGeometry.add(geometryId))throw new IOException("Invalid geometry reference");if(!Objects.equals(value,Json.map("wkt",g.get("wkt"),"srid",g.get("srid"),"verticalSrid",g.get("verticalSrid"),"axisOrder",g.get("axisOrder"),"dimensions",g.get("dimensions"))))throw new IOException("Geometry descriptor value differs from its record");}}
-        for(var g:geometries.values()){if(!Objects.equals(g.get("geometryType"),GeometryCodec.fromWkt(g.get("wkt"),g.get("srid"),g.get("verticalSrid")).get("geometryType")))throw new IOException("Geometry type differs from WKT");if(!descriptors.containsKey(g.get("descriptorId"))||!Objects.equals(descriptors.get(g.get("descriptorId")).get("geometryId"),g.get("id")))throw new IOException("Orphan geometry record");}
+        Set<String> descriptorGeometry=workspace==null?new HashSet<>():workspace.set();
+        int geometryWorkers=adaptive&&workspace==null&&geometries.size()>=4096
+            ? Math.min(Runtime.getRuntime().availableProcessors(),8) : 1;
+        for(var d:descriptors.values()) {
+            context.checkpoint();
+            if(!d.containsKey("value"))throw new IOException("Descriptor value is absent");
+            if(!objects.containsKey(d.get("objectId")))throw new IOException("Descriptor owner is missing");
+            Object value=d.get("value");
+            if(!descriptorNames.add(d.get("objectId")+"\u0000"+d.get("name")))throw new IOException("Duplicate Descriptor field");
+            String classId=memberships.get(d.get("objectId"));
+            String declaredType=declaredTypes.get(classId+"\u0000"+d.get("name"));
+            if(declaredType==null)throw new IOException("Descriptor declaration is missing");
+            if("DResource".equals(declaredType)&&value!=null&&!resources.containsKey(ValueCodec.map(value).get("resourceId")))
+                throw new IOException("Descriptor resource is missing");
+            if("DGeometry".equals(declaredType)&&value!=null) {
+                if(!(d.get("geometryId") instanceof String geometryId))throw new IOException("Geometry identity is missing");
+                Map<String,Object> g=geometries.get(geometryId);
+                if(g==null||!Objects.equals(g.get("descriptorId"),d.get("id"))||!descriptorGeometry.add(geometryId))
+                    throw new IOException("Invalid geometry reference");
+                var geometryValue=ValueCodec.map(value);
+                if(!Objects.equals(geometryValue,geometryMetadata(g)))
+                    throw new IOException("Geometry descriptor value differs from its record");
+                if(geometryWorkers==1)validateGeometry(g,geometryValue);
+            } else {
+                if(d.get("geometryId")!=null)throw new IOException("Unexpected geometry identity");
+                PackageValueCodec.validateValue(declaredType,value,workspace!=null,0);
+            }
+        }
+        if(descriptorGeometry.size()!=geometries.size())throw new IOException("Orphan geometry record");
+        if(geometryWorkers>1)validateGeometries(geometries.values(),context,geometryWorkers);
         Set<String> edgeKeys=workspace==null?new HashSet<>():workspace.set();
         for(String edgeList:List.of("relationships","classRelationships")){boolean objectEdge=edgeList.equals("relationships");Map<String,Map<String,Object>> endpoints=objectEdge?objects:classes;for(Object raw:(List<?>)graph.get(edgeList)){var edge=(Map<String,Object>)raw;if(!edgeKeys.add(edgeList+"\u0000"+edge.get("sourceId")+"\u0000"+edge.get("targetId")+"\u0000"+edge.get("label")))throw new IOException("Duplicate domain relationship");if(!endpoints.containsKey(edge.get("sourceId"))||!endpoints.containsKey(edge.get("targetId"))||!(edge.get("label") instanceof String))throw new IOException("Invalid relationship endpoint");}}
         Set<String> classEdgeKeys=workspace==null?new HashSet<>():workspace.set();for(Object raw:(List<?>)graph.get("classRelationships")){var edge=(Map<String,Object>)raw;classEdgeKeys.add(edge.get("sourceId")+"\u0000"+edge.get("targetId")+"\u0000"+edge.get("label"));}
@@ -39,6 +74,43 @@ final class PackageGraphValidator {
             throw new IOException("Package contains resource content with no resource identity");
         Set<String> entityNames=workspace==null?new HashSet<>():workspace.set();for(String kind:List.of("Pattern","UserTool"))for(var row:ids.get(kind).values())if(!entityNames.add(kind+"\u0000"+row.get("name")))throw new IOException("Duplicate named entity");
         validatePatternRows((List<?>)graph.get("patterns"),classes,workspace);
+    }
+
+    private static Map<String,Object> geometryMetadata(Map<String,Object> row) {
+        return Json.map("wkt",row.get("wkt"),"srid",row.get("srid"),"verticalSrid",row.get("verticalSrid"),
+            "axisOrder",row.get("axisOrder"),"dimensions",row.get("dimensions"));
+    }
+
+    private static void validateGeometry(Map<String,Object> row,Map<String,Object> metadata)throws IOException {
+        if(!Objects.equals(row.get("geometryType"),GeometryCodec.validateMetadata(metadata)))
+            throw new IOException("Geometry type differs from WKT");
+    }
+
+    /** Workers only receive heap-backed metadata. The calling thread owns the cancellation checkpoint. */
+    private static void validateGeometries(Collection<Map<String,Object>> rows,PackageValidationContext context,
+            int workers)throws IOException {
+        context.checkpoint();
+        var stop=new AtomicBoolean();
+        try(var pool=new ForkJoinPool(workers)) {
+            var validation=pool.submit(()->rows.parallelStream().forEach(row->{
+                if(stop.get())return;
+                try {validateGeometry(row,geometryMetadata(row));}
+                catch(IOException failure){throw new UncheckedIOException(failure);}
+            }));
+            try {
+                for(;;) {
+                    context.checkpoint();
+                    try {validation.get(100,TimeUnit.MILLISECONDS);return;}
+                    catch(TimeoutException pending) {}
+                }
+            } catch(ExecutionException failure) {
+                if(failure.getCause() instanceof UncheckedIOException io)throw io.getCause();
+                throw new IOException("Invalid geometry metadata",failure.getCause());
+            } catch(InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new InterruptedIOException("Package validation cancelled");
+            } finally {stop.set(true);}
+        }
     }
     private static void validatePortableShape(String kind,Map<?,?> row)throws IOException{
         if(!kind.equals("DResource")&&!(row.get("namespaceId") instanceof String))throw new IOException("Missing source Namespace");

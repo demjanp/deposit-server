@@ -10,7 +10,7 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 
-/** Durable package metadata and verified upload progress. The ZIP and index stay on disk. */
+/** Durable package metadata and verified upload progress. The ZIP and staged resources stay on disk. */
 public final class ExchangeRepository {
     private static final String STAGE_COLUMNS = """
         id,actor_id,scope,state,admission_id,input_kind,include_history,writer_bound,

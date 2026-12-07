@@ -15,6 +15,7 @@ import deposit.repository.PruneRepository;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.ZonedDateTime;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -201,6 +202,7 @@ public final class StorageManager implements AutoCloseable {
     private StorageAdmission.OwnerState reconcileOutputIntent(StorageAdmission.Reservation reservation)throws java.io.IOException {
         return switch(reservation.ownerKind){
             case "ocfl-publication" -> reconcilePublication(reservation);
+            case StorageAdmission.IMPORT_PUBLICATION -> reconcileImportPublication(reservation);
             case "tabular-load" -> reconcileTableStage(reservation);
             case "import-plan" -> reconcilePackageStage(reservation);
             case "export-scratch" -> reconcileExportScratch(reservation);
@@ -283,6 +285,34 @@ public final class StorageManager implements AutoCloseable {
             Files.deleteIfExists(files.path(workspace+"/shared-strings.dat"));
             Files.deleteIfExists(files.path(workspace+"/shared-strings.idx"));
             Files.deleteIfExists(files.path(workspace));
+            return StorageAdmission.OwnerState.absent();
+        }
+    }
+
+    private StorageAdmission.OwnerState reconcileImportPublication(StorageAdmission.Reservation reservation)throws java.io.IOException {
+        var intent=reservation.writeIntent();
+        if(!(intent.get("actorId") instanceof String actor)
+                || !(intent.get("receiptScope") instanceof String scope)
+                || !(intent.get("resourceIds") instanceof List<?> ids)
+                || ids.isEmpty() || reservation.operationId==null)
+            return StorageAdmission.OwnerState.uncertain();
+        var resources=new ArrayList<String>(ids.size());
+        for(Object value:ids){
+            if(!(value instanceof String id)||!id.matches("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"))
+                return StorageAdmission.OwnerState.uncertain();
+            resources.add(id);
+        }
+        try(var tx=db.beginTx()){
+            var attempt=operations.find(actor,scope,reservation.operationId);
+            if(attempt==null)return StorageAdmission.OwnerState.uncertain();
+            if("COMMITTED".equals(attempt.state()))return StorageAdmission.OwnerState.absent();
+            if(!Set.of("FAILED_ROLLED_BACK","CANCELLED_ROLLED_BACK").contains(attempt.state()))
+                return StorageAdmission.OwnerState.uncertain();
+            var repo=new ResourceRepository(tx,new CoreRepository(tx,ZonedDateTime.now(java.time.ZoneOffset.UTC)));
+            if(transfers.hasAnyResource(resources))return StorageAdmission.OwnerState.uncertain();
+            for(String resource:resources)
+                if(repo.completed(resource)!=null)return StorageAdmission.OwnerState.uncertain();
+            for(String resource:resources)content.purge(resource);
             return StorageAdmission.OwnerState.absent();
         }
     }
@@ -488,7 +518,7 @@ public final class StorageManager implements AutoCloseable {
                 if(pruning.items(id).stream().noneMatch(item->admission.hasCollectionDependency(item.id(),item.resource())))
                     pruning.delete(id);
             // Runtime cleanup is safe only when a durable receipt proves the import transaction committed.
-            admission.reconcileSettled(reservation->Set.of("ocfl-publication","tabular-load","import-plan","export-scratch","exchange-stage").contains(reservation.ownerKind)
+            admission.reconcileSettled(reservation->Set.of("ocfl-publication",StorageAdmission.IMPORT_PUBLICATION,"tabular-load","import-plan","export-scratch","exchange-stage").contains(reservation.ownerKind)
                 ?reconcileOutputIntent(reservation):reconcileRuntimeImportWrite(reservation));
             operationMaintenance.finishCleanup();
         } catch (Exception e) { diagnostic = "Resource maintenance pending: " + e.getClass().getSimpleName(); }

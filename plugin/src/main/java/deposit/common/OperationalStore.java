@@ -174,10 +174,22 @@ public final class OperationalStore implements AutoCloseable {
     }
 
     public <T> T write(long payloadBytes, SqlWork<T> work) {
+        return write(payloadBytes,work,false);
+    }
+
+    /** Keep result segment commits durable while deferring small automatic checkpoints. */
+    public <T> T writeResultSegments(long payloadBytes,SqlWork<T> work) {
+        return write(payloadBytes,work,true);
+    }
+
+    private <T> T write(long payloadBytes,SqlWork<T> work,boolean resultSegments) {
         try {
             // Reserve short-lived headroom for table/index pages, WAL and checkpoint growth.
             return admission.operationalWrite(path, Math.addExact(64 * 1024L, Math.multiplyExact(4, payloadBytes)), () -> {
                 try (var connection = connect(false)) {
+                    if(resultSegments)try(var statement=connection.createStatement()) {
+                        statement.execute("PRAGMA wal_autocheckpoint=16384");
+                    }
                     connection.setAutoCommit(false);
                     try {
                         T result = work.run(connection);

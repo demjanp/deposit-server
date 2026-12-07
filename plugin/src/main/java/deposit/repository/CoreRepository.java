@@ -16,6 +16,7 @@ public final class CoreRepository implements CoreProjectionRepository.Access {
     private final RequestContext context;
     private final ZonedDateTime timestamp;
     private final CoreProjectionRepository projections;
+    private GeometryRepository geometryRepository;
     public CoreRepository(Transaction tx,ZonedDateTime timestamp) {this(tx,timestamp,null);}
     public CoreRepository(RequestContext context) {this(context.tx,context.timestamp,context);}
     private CoreRepository(Transaction tx,ZonedDateTime timestamp,RequestContext context) {
@@ -168,11 +169,18 @@ public final class CoreRepository implements CoreProjectionRepository.Access {
     public Relationship assign(Node object,Node clazz,String actor) {
         return assignRestored(object,clazz,actor,null);
     }
+    /** Assign the first class of an object that this transaction just created. */
+    public Relationship assignNew(Node object,Node clazz,String actor) {
+        return assignRestored(object,clazz,actor,null,true);
+    }
     public Relationship assignRestored(Node object,Node clazz,String actor,String restoredId) {
+        return assignRestored(object,clazz,actor,restoredId,false);
+    }
+    private Relationship assignRestored(Node object,Node clazz,String actor,String restoredId,boolean newObject) {
         edgeKind(MEMBER_OF,object,clazz);
         String namespace=edgeNamespace(object,clazz);
         String key=Json.write(List.of(namespace,id(object)));
-        Relationship existing=tx.findRelationship(MEMBER_OF,IDENTITY_KEY,key);
+        Relationship existing=newObject?null:tx.findRelationship(MEMBER_OF,IDENTITY_KEY,key);
         if(existing!=null && existing.getEndNode().equals(clazz)) return existing;
         var history=historyMutation();if(history!=null)history.changing(object);
         String id=restoredId!=null?restoredId:existing==null?UUID.randomUUID().toString():id(existing);
@@ -203,7 +211,12 @@ public final class CoreRepository implements CoreProjectionRepository.Access {
     }
     public Node owner(Node descriptor) {return descriptor.getSingleRelationship(RelationshipType.withName("HAS_DESCRIPTOR"),Direction.INCOMING).getStartNode();}
     public String descriptorType(Node descriptor) {return (String)declaration(objectClass(owner(descriptor)),(String)descriptor.getProperty("name")).getProperty("type");}
-    private GeometryRepository geometry(){return new GeometryRepository(tx,this);}
+    private GeometryRepository geometry(){
+        if(geometryRepository==null)geometryRepository=new GeometryRepository(tx,this);
+        return geometryRepository;
+    }
+
+    public Node descriptorGeometry(Node descriptor) {return geometry().geometry(descriptor);}
     @Override public Node geometry(Node descriptor) {return geometry().geometry(descriptor);}
     private ResourceRepository resources(){return new ResourceRepository(tx,this);}
     public Object descriptorValue(Node descriptor) {
@@ -215,9 +228,15 @@ public final class CoreRepository implements CoreProjectionRepository.Access {
         return ValueCodec.decode(type,descriptor.getProperty("value",null));
     }
     public boolean writeValue(Node descriptor,String type,Object value,String actor) {
+        return writeValue(descriptor,type,value,actor,false);
+    }
+    private boolean writeValue(Node descriptor,String type,Object value,String actor,boolean verifiedGeometry) {
         var history=historyMutation();if(history!=null)history.changing(descriptor);
         boolean changed=false;String encoding=switch(type){case "DGeometry"->"geometry";case "DResource"->"resource";case "List","DDict"->"json";default->"native";};
-        if(type.equals("DGeometry"))changed=geometry().write(descriptor,value,actor);
+        if(type.equals("DGeometry")) {
+            var geometry=geometry();
+            changed=verifiedGeometry?geometry.writeVerified(descriptor,value,actor):geometry.write(descriptor,value,actor);
+        }
         else if(type.equals("DResource")){
             changed=resources().write(descriptor,value,actor,resourceWriteRole(actor,(String)descriptor.getProperty("namespaceId")));
         }
@@ -234,9 +253,9 @@ public final class CoreRepository implements CoreProjectionRepository.Access {
         if(reuse&&state.namespaceRoles.containsKey(namespace))return state.namespaceRoles.get(namespace);
         return role(user,namespace);
     }
-    /** Materialization-only resource attachment; ordinary public value authorization is unchanged. */
+    /** Materialize a value from a validated package, including import-scoped resource attachments. */
     public boolean writeImportedValue(Node descriptor,String type,Object value,String actor,ResourceRepository.ImportedResources imported) {
-        if(!"DResource".equals(type)||value==null)return writeValue(descriptor,type,value,actor);
+        if(!"DResource".equals(type)||value==null)return writeValue(descriptor,type,value,actor,true);
         boolean changed=resources().writeImported(descriptor,value,actor,imported);
         changed=update(descriptor,Json.map("encoding","resource","value",null),actor)||changed;
         if(changed)audit(descriptor,actor);return changed;

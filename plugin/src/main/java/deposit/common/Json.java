@@ -22,8 +22,13 @@ public final class Json {
     // entire spill index into heap, so aggregate exchange serialization omits it.
     private static final ObjectMapper STREAM_MAPPER = new ObjectMapper()
         .enable(DeserializationFeature.USE_LONG_FOR_INTS);
+    private static final ObjectMapper STRICT_PACKAGE_MAPPER = new ObjectMapper()
+        .enable(DeserializationFeature.USE_LONG_FOR_INTS)
+        .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+        .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
     static {
         STREAM_MAPPER.getFactory().setStreamReadConstraints(com.fasterxml.jackson.core.StreamReadConstraints.builder().maxStringLength(Integer.MAX_VALUE).build());
+        STRICT_PACKAGE_MAPPER.getFactory().setStreamReadConstraints(STREAM_MAPPER.getFactory().streamReadConstraints());
         var module=new com.fasterxml.jackson.databind.module.SimpleModule();
         module.addSerializer(PackageWorkspace.Text.class,new JsonSerializer<PackageWorkspace.Text>() {
             @Override public void serialize(PackageWorkspace.Text text,com.fasterxml.jackson.core.JsonGenerator generator,SerializerProvider provider)throws java.io.IOException {
@@ -58,6 +63,10 @@ public final class Json {
     }
     public static Map<String,Object> sourceRecord(String value) {
         try{return STREAM_MAPPER.readValue(value,Map.class);}catch(Exception e){throw new IllegalArgumentException("Invalid source record",e);}
+    }
+    @SuppressWarnings("unchecked")
+    static Map<String,Object> readPackage(InputStream input) throws java.io.IOException {
+        return STRICT_PACKAGE_MAPPER.readValue(input,Map.class);
     }
     /** Read object records from one named JSON array without materializing the array. */
     public static final class ArrayReader implements AutoCloseable {

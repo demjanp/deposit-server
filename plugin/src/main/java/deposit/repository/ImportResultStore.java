@@ -180,7 +180,7 @@ public final class ImportResultStore {
             payload += bytes(entry.value()) + bytes(entry.key()) + bytes(entry.mapKey());
             counts.merge(segment.collection(), 1, Integer::sum);
         }
-        store.write(payload, db -> {
+        store.writeResultSegments(payload, db -> {
             try (var insert = db.prepareStatement("INSERT INTO import_result_entries VALUES (?,?,?,?,?,?,?,?)");
                  var update = db.prepareStatement("UPDATE import_result_collections SET count=count+? WHERE result_id=? AND id=?")) {
                 for (var segment : segments) {

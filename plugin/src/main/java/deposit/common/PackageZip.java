@@ -3,7 +3,10 @@ package deposit.common;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
+import java.util.HexFormat;
 import java.util.Map;
 import java.util.function.Predicate;
 import java.util.zip.*;
@@ -37,7 +40,7 @@ final class PackageZip {
                 Files.newOutputStream(path, StandardOpenOption.CREATE_NEW),budget,checkpoint));
         }
 
-        void add(String name, Path file) throws IOException {
+        long add(String name, Path file) throws IOException {
             var nameBytes = name.getBytes(StandardCharsets.US_ASCII);
             long size = Files.size(file), offset = position;
             var crc = new CRC32();
@@ -51,8 +54,12 @@ final class PackageZip {
             put(local,nameBytes.length,2); put(local,large?20:0,2); local.write(nameBytes);
             if (large) extra(local,size,size);
             local.writeTo(archive);
-            long written = read(file,(bytes,count)->archive.write(bytes,0,count));
-            if (written != size) throw invalid("Package member changed while writing");
+            var writtenCrc=new CRC32();
+            long written = read(file,(bytes,count)->{
+                archive.write(bytes,0,count);
+                writtenCrc.update(bytes,0,count);
+            });
+            if (written != size || writtenCrc.getValue()!=crc.getValue()) throw invalid("Package member changed while writing");
             position = Math.addExact(position, Math.addExact(local.size(),size));
 
             var extra = new ByteArrayOutputStream();
@@ -66,6 +73,7 @@ final class PackageZip {
             put(directory,0,2); put(directory,0,2); put(directory,0,2); put(directory,0,4);
             put(directory,Math.min(offset,LIMIT),4); directory.write(nameBytes); extra.writeTo(directory);
             entries = Math.addExact(entries,1);
+            return written;
         }
 
         private long read(Path file, Bytes action) throws IOException {

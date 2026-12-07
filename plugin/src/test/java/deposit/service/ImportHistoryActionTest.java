@@ -384,7 +384,7 @@ class ImportHistoryActionTest {
 
     @Test void allImportAnalysisEntryPointsAvoidScientificHistoryAndPatternCanonicalization() {
         createNamespace("persistent");long revisions=revisionCount();
-        for(String procedure:List.of("deposit.import.analyze","deposit.import.rows","deposit.import.dataByPattern"))
+        for(String procedure:List.of("deposit.import.rows","deposit.import.dataByPattern"))
             invoke(procedure,UUID.randomUUID().toString(),0,Map.of(),true,context->{});
         assertEquals(0,sequence());assertEquals(revisions,revisionCount());
         assertTrue(hasPatternProposal());

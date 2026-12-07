@@ -26,11 +26,12 @@ class CrossOperationImportAdmissionTest {
  }
  @AfterEach void tearDown(){try{if(database!=null&&server!=null){management.unregisterTransactionEventListener("neo4j",server);database.getDependencyResolver().resolveDependency(org.neo4j.monitoring.Monitors.class).removeMonitorListener(server);}}finally{try{if(server!=null&&server.storage!=null)server.storage.close();}finally{try{if(management!=null)management.shutdown();}finally{if(database!=null)ServerContext.detach(database.databaseId().databaseId().uuid());if(previousConfig==null)System.clearProperty("deposit.config");else System.setProperty("deposit.config",previousConfig);}}}}
  @Test void analysisAndApplyReleaseSecondaryReservationsAcrossOperations()throws Exception {
-  var source=publishPackage();
+  var source=Map.of("rows",List.of(Map.of("id","sample","values",Map.of("code","one"))));
+  var targets=Map.of("code",Map.of("object","item","className","Specimen","descriptor","Code","type","String"));
   String volume=server.storage.admission.volumeId(server.storage.files.root);
   long initialCommitment=commitments(volume);
   UUID analyze=UUID.randomUUID(),apply=UUID.randomUUID();
-  Map<String,Object> analysis=call("deposit.import.analyze",analyze,args("source",source,"rules",Json.map("alwaysCreate",List.of("Specimen"))));
+  Map<String,Object> analysis=call("deposit.import.rows",analyze,args("source",source,"targets",targets,"relationships",List.of(),"rules",Map.of()));
   String planId=(String)analysis.get("planId");
   Map<String,Object> initialPlan=planSnapshot(planId);
   assertNotNull(planId);assertEquals(0,collectionCount(analysis,"conflicts"));
@@ -77,20 +78,6 @@ class CrossOperationImportAdmissionTest {
    "resultId",plan.resultId(),"stagingPath",plan.stagingPath(),"admissionId",plan.admissionId());
  }
 
- private Map<String,Object> publishPackage()throws Exception {
-  String source=UUID.randomUUID().toString(),clazz=UUID.randomUUID().toString();
-  String object=UUID.randomUUID().toString(),descriptor=UUID.randomUUID().toString(),member=UUID.randomUUID().toString();
-  var decl=List.of(entity("ClassDescriptor",source,UUID.randomUUID().toString(),args("classId",clazz,"name","Code","type","String","order",0L,"comment","")));
-  var clazzRow=entity("Class",source,clazz,args("name","Specimen","position",0L,"order",0L,"comment","","descriptors",decl));
-  var obj=entity("Object",source,object,args("classId",clazz,"position",List.of(0.0,0.0)));
-  var desc=entity("Descriptor",source,descriptor,args("objectId",object,"name","Code","value","one"));
-  var mem=entity("Membership",source,member,args("objectId",object,"classId",clazz));
-  var manifest=args("packageId",UUID.randomUUID().toString(),"sourceNamespaceId",source,"name","Cross","description","","depositVersion",null,"historyMode","disabled","exportedRevision",0L,"createdAt","2026-01-01T00:00:00Z","rootIds",List.of(),"scope","namespace");
-  var graph=args("classes",List.of(clazzRow),"objects",List.of(obj),"descriptors",List.of(desc),"geometries",List.of(),"memberships",List.of(mem),"relationships",List.of(),"classRelationships",List.of(),"patterns",List.of(),"userTools",List.of(),"resources",List.of());
-  Path archive=temporary.resolve("small.zip");
-  ExchangePackageCodec.write(archive,manifest,graph,null,Map.of());
-  return ExchangeTestFixture.receive(server,database,actor,namespace,archive);
- }
  private long countNodes(String label){try(var tx=database.beginTx()){long count=tx.findNodes(Label.label(label)).stream().count();tx.rollback();return count;}}
  private Map<String,Object> call(String procedure,UUID operation,Map<String,Object> request)throws Exception {try(var tx=database.beginTx()){var context=new RequestContext(tx,args("token",token,"operationId",operation.toString()));context.publicCall=true;context.procedure=procedure;context.request=request;var actions=new SessionActionService(context);actions.begin(procedure,ProcedureCatalog.spec(procedure).bindings().stream().map(request::get).collect(java.util.stream.Collectors.toList()));var row=(DataRow)new ProcedureService(context).execute().findFirst().orElseThrow();actions.observe();tx.commit();return row.data;}}
  private Set<String> admissions(UUID operation)throws Exception {var ids=new TreeSet<String>();try(var paths=Files.list(server.storage.files.root.resolve("admission"))){for(Path p:paths.filter(Files::isRegularFile).toList()){if(operation.toString().equals(Json.read(Files.readString(p)).get("operationId")))ids.add(Json.read(Files.readString(p)).get("ownerKind")+":"+Json.read(Files.readString(p)).get("purpose"));}}return ids;}
@@ -105,5 +92,4 @@ class CrossOperationImportAdmissionTest {
  }
  private static long collectionCount(Map<String,Object> envelope,String name){Object value=ValueCodec.map(envelope.get("collections")).get(name);return value==null?0L:((Number)ValueCodec.map(value).get("count")).longValue();}
  private static Map<String,Object> args(Object... values){var map=new LinkedHashMap<String,Object>();for(int i=0;i<values.length;i+=2)map.put((String)values[i],values[i+1]);return map;}
- private static Map<String,Object> entity(String kind,String source,String id,Map<String,Object> fields){var map=new LinkedHashMap<String,Object>();map.put("kind",kind);map.put("id",id);map.put("namespaceId",source);map.putAll(fields);return map;}
 }

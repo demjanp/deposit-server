@@ -28,14 +28,14 @@ public abstract class ActionService extends BaseService {
         if(serverScope)c.server.lockServer(c.state);
         if(!serverScope)repo.lockNamespace(c.namespaceId);
         String scope=serverScope?"server":c.namespaceId;
-        String hash=c.state.operationClaimed?c.inputHash:CursorCodec.requestHash(c,Json.write(Json.map("procedure",procedure,"request",request,"expectedRevision",(Set.of("deposit.import.analyze","deposit.import.rows","deposit.import.dataByPattern","deposit.import.apply").contains(procedure)||procedure.equals("deposit.import.cloneNamespace"))?null:c.expectedRevision)));
-        boolean importApply=procedure.equals("deposit.import.apply");
+        String hash=c.state.operationClaimed?c.inputHash:CursorCodec.requestHash(c,Json.write(Json.map("procedure",procedure,"request",request,"expectedRevision",(Set.of("deposit.import.rows","deposit.import.dataByPattern","deposit.import.apply").contains(procedure)||procedure.equals("deposit.import.cloneNamespace"))?null:c.expectedRevision)));
+        boolean importApply=prepareImport!=null||procedure.equals("deposit.import.exchange");
         long lockedRevision=serverScope?c.server.revision(c.state):repo.namespaceSequence(namespace);
         c.revision=lockedRevision;
         if(importApply) {
             ImportWriteBudget.forRequest(c);
             // Validate the analyzed plan before capturing import history.
-            work=prepareImport.get();
+            if(prepareImport!=null)work=prepareImport.get();else checkRevision();
         } else checkRevision();
         boolean domain=!serverScope&&(DomainService.COMMANDS.contains(procedure)||procedure.equals("deposit.apply.batch"));
         boolean reversal=!serverScope&&Set.of("deposit.utils.undo","deposit.utils.redo","deposit.utils.restore").contains(procedure);
@@ -83,7 +83,7 @@ public abstract class ActionService extends BaseService {
         boolean importResult=isImportResult(change.outcome().data());
         if(importResult)new ImportResultRepository(c).publish(change.outcome().data());
         repo.saveReceipt(c,scope,hash,change.outcome());
-        if(importResult&&c.state.importWriteBudget!=null)c.state.importWriteBudget.finish();
+        if((importResult||importApply)&&c.state.importWriteBudget!=null)c.state.importWriteBudget.finish();
         return change.outcome();
     }
     private HistoryWorkspace historyWorkspace(){

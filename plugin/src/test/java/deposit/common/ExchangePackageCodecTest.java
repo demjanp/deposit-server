@@ -62,35 +62,64 @@ class ExchangePackageCodecTest {
         assertEquals("namespace",ExchangePackageCodec.validateSummary(archive).scope());
     }
 
-    @Test void inspectionIndexMaintainsWriteHeadroomAcrossUnevenPageGrowth() throws Exception {
-        var manifest = manifest();
+    @Test void receivingStagesContentAndDefersGraphValidation() throws Exception {
+        Path archive = temp.resolve("received.zip");
+        Path content = temp.resolve("content");
         var graph = graph();
-        var tools = new ArrayList<Map<String, Object>>();
-        for (int i = 0; i < 80; i++) {
-            tools.add(Json.map("kind", "UserTool", "id", UUID.randomUUID().toString(),
-                    "namespaceId", manifest.get("sourceNamespaceId"), "name", "Tool " + i,
-                    "data", "x".repeat(i % 5 == 0 ? 240_001 : 1_003)));
+        Path resource = temp.resolve("example.bin");
+        Files.writeString(resource, "uploaded member");
+        String hash = ResourceFiles.checksum(resource);
+        graph.put("resources", List.of(Json.map("kind", "DResource", "id", UUID.randomUUID().toString(),
+                "filename", "example.bin", "mediaType", "application/octet-stream", "bytes", Files.size(resource),
+                "sha256", hash, "entry", "resources/" + hash)));
+        ExchangePackageCodec.write(archive, manifest(), graph, null, Map.of(hash, resource));
+        assertEquals(2L, ExchangePackageCodec.receive(archive, content, null, () -> {}));
+        assertArrayEquals(Files.readAllBytes(resource), Files.readAllBytes(content.resolve(hash)));
+
+        Path rejected = temp.resolve("invalid.zip");
+        graph.put("objects", List.of(Json.map("kind", "Object", "id", UUID.randomUUID().toString())));
+        ExchangePackageCodec.write(rejected, manifest(), graph, null, Map.of(hash, resource));
+        assertEquals(2L,ExchangePackageCodec.receive(rejected,temp.resolve("rejected"),null,()->{}));
+        assertThrows(java.io.IOException.class,
+                ()->ExchangePackageCodec.withImportPackage(rejected,null,()->{},packet->packet));
+    }
+
+    @Test void applyChecksGeometryTypeAgainstWkt() throws Exception {
+        var sourceManifest=manifest();
+        String namespace=(String)sourceManifest.get("sourceNamespaceId"),clazz=UUID.randomUUID().toString();
+        var graph=graph();
+        graph.put("classes",List.of(Json.map("kind","Class","id",clazz,"namespaceId",namespace,
+            "name","Specimen","descriptors",List.of(declaration(namespace,clazz,"Location","DGeometry")))));
+        var objects=new ArrayList<Map<String,Object>>();
+        var memberships=new ArrayList<Map<String,Object>>();
+        var descriptors=new ArrayList<Map<String,Object>>();
+        var geometries=new ArrayList<Map<String,Object>>();
+        var point=Json.map("wkt","POINT (1 2)","srid",null,"verticalSrid",null,"axisOrder","xy","dimensions",2L);
+        for(int i=0;i<4096;i++) {
+            String object=UUID.randomUUID().toString(),descriptor=UUID.randomUUID().toString(),geometry=UUID.randomUUID().toString();
+            objects.add(Json.map("kind","Object","id",object,"namespaceId",namespace,"classId",clazz));
+            memberships.add(Json.map("kind","Membership","id",UUID.randomUUID().toString(),"namespaceId",namespace,
+                "objectId",object,"classId",clazz));
+            descriptors.add(Json.map("kind","Descriptor","id",descriptor,"namespaceId",namespace,"objectId",object,
+                "name","Location","geometryId",geometry,"value",point));
+            var geometryRow=new LinkedHashMap<>(point);
+            geometryRow.putAll(Json.map("kind","DGeometry","id",geometry,"namespaceId",namespace,
+                "descriptorId",descriptor,"geometryType","Point"));
+            geometries.add(geometryRow);
         }
-        graph.put("userTools", tools);
-        Path archive = temp.resolve("package.zip");
-        ExchangePackageCodec.write(archive, manifest, graph, null, Map.of());
+        graph.put("objects",objects);graph.put("memberships",memberships);
+        graph.put("descriptors",descriptors);graph.put("geometries",geometries);
+        Path valid=temp.resolve("bulk-geometry.zip");
+        ExchangePackageCodec.write(valid,sourceManifest,graph,null,Map.of());
+        assertEquals(1L,ExchangePackageCodec.receive(valid,temp.resolve("bulk-geometry"),null,()->{}));
 
-        var budget = new ExportRecords.StorageBudget() {
-            private long available;
-
-            @Override public void reserve(long bytes) {
-                if (available < bytes) available += Math.max(64 * 1024L, bytes - available);
-            }
-
-            @Override public void materialized(long bytes) throws java.io.IOException {
-                if (bytes > available) throw new java.io.IOException("Write exceeded the reservation");
-                available -= bytes;
-            }
-        };
-        ExchangePackageIndex.build(archive, temp.resolve("content"), budget, () -> {});
-        Path index = temp.resolve(ExchangePackageIndex.FILE);
-        var collections = ValueCodec.map(ExchangePackageIndex.inspect(index).get("collections"));
-        assertEquals((long) tools.size(), ValueCodec.map(collections.get("userTools")).get("count"));
+        geometries.getLast().put("geometryType","LineString");
+        Path invalid=temp.resolve("bulk-wrong-type.zip");
+        ExchangePackageCodec.write(invalid,sourceManifest,graph,null,Map.of());
+        assertEquals(1L,ExchangePackageCodec.receive(invalid,temp.resolve("bulk-wrong-type"),null,()->{}));
+        var failure=assertThrows(java.io.IOException.class,
+            ()->ExchangePackageCodec.withImportPackage(invalid,null,()->{},packet->packet));
+        assertTrue(failure.getMessage().contains("Geometry type differs from WKT"),failure.toString());
     }
 
     @Test void namespaceUserToolSurvivesStreamingValidationAndStrictlyBindsToSource() throws Exception {
@@ -312,7 +341,10 @@ class ExchangePackageCodecTest {
         Path path=temp.resolve("mixed-case.zip");ExchangePackageCodec.write(path,manifest,graph,null,Map.of());
         var decoded=ExchangePackageCodec.validate(path);assertEquals(id.toUpperCase(Locale.ROOT),ValueCodec.map(((List<?>)decoded.graph().get("classes")).getFirst()).get("id"));assertDoesNotThrow(()->ExchangePackageCodec.validateSummary(path));
         graph.put("objects",List.of(Json.map("kind","Object","id",id,"namespaceId",ns,"classId",id),Json.map("kind","Object","id",id.toUpperCase(Locale.ROOT),"namespaceId",ns,"classId",id)));reject(manifest,graph,null);
-        manifest.put("packageId","1-1-1-1-1");reject(manifest,graph(),null);
+        manifest.put("packageId","1-1-1-1-1");
+        Path legacyArchive=temp.resolve("invalid-legacy-id.zip");
+        writeFixture(legacyArchive,manifest,graph(),Map.of());
+        assertThrows(java.io.IOException.class,()->ExchangePackageCodec.validate(legacyArchive));
     }
     @Test void nestedDeclarationAndHistoricalIdentitiesCannotDuplicateByCase()throws Exception{
         var manifest=manifest();manifest.put("historyMode","persistent");String ns=(String)manifest.get("sourceNamespaceId"),id="abcdefab-cdef-4abc-8def-abcdefabcdef",clazz=UUID.randomUUID().toString();var graph=graph();

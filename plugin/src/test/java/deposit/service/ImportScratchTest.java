@@ -2,11 +2,32 @@ package deposit.service;
 
 import static org.junit.jupiter.api.Assertions.*;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class ImportScratchTest {
     @TempDir Path temporary;
+
+    @Test void boundedMemoryMappingsPreserveOrderedMapSemantics()throws Exception {
+        try(var scratch=new ImportScratch(temporary,()->{})){
+            for(boolean memory:new boolean[]{false,true}){
+                var mapping=scratch.<String>orderedMap(memory);
+                mapping.store("c","last");
+                mapping.store("a",null);
+                mapping.store("b","old");
+                assertEquals("old",mapping.put("b","new"));
+                assertTrue(mapping.containsKey("a"));
+                assertNull(mapping.get("a"));
+                assertEquals(List.of("a","b","c"),new ArrayList<>(mapping.keySet()));
+                assertEquals("last",mapping.remove("c"));
+                assertEquals(2,mapping.size());
+                mapping.clear();
+                assertTrue(mapping.isEmpty());
+            }
+        }
+    }
 
     @Test void repeatedReadsReuseStatementAndRebindValues()throws Exception {
         try(var scratch=new ImportScratch(temporary,()->{})){

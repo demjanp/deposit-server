@@ -80,6 +80,40 @@ class OcflResourceStorageTest {
             var bad=new ResourceStorage.Content(ID,NAME,3,"0".repeat(64));assertThrows(IOException.class,()->storage.publish(bad,source));storage.verify(content());
         }
     }
+
+    @Test void importPublicationLeavesExpectedDigestCheckingToReadBack()throws Exception {
+        try(var storage=new OcflResourceStorage(root,work)){
+            Files.writeString(source,"xyz");
+            storage.publishImported(content(),source);
+            assertTrue(storage.exists(ID));
+            assertThrows(IOException.class,()->storage.verify(content()));
+            assertThrows(IOException.class,()->storage.archiveSource(content()));
+            assertThrows(IOException.class,()->storage.publishImported(content(),source));
+        }
+    }
+
+    @Test void bulkPublicationKeepsIndependentObjectsAndQuiescesAfterFailure()throws Exception {
+        try(var storage=new OcflResourceStorage(root,work)){
+            var files=new ArrayList<ResourceStorage.ImportFile>();
+            for(int i=0;i<16;i++){
+                var content=new ResourceStorage.Content(UUID.randomUUID().toString(),NAME,3,HASH);
+                files.add(new ResourceStorage.ImportFile(content,source));
+            }
+            storage.publishImportedBatch(files,()->{});
+            for(var file:files)storage.verify(file.content());
+            storage.assertWorkClean();
+
+            var invalid=new ArrayList<ResourceStorage.ImportFile>();
+            for(int i=0;i<16;i++){
+                var content=new ResourceStorage.Content(UUID.randomUUID().toString(),NAME,3,HASH);
+                invalid.add(new ResourceStorage.ImportFile(content,i==8?directory.resolve("absent"):source));
+            }
+            assertThrows(IOException.class,()->storage.publishImportedBatch(invalid,()->{}));
+            storage.assertWorkClean();
+            for(var file:invalid)storage.purge(file.content().resourceId());
+            assertEquals(files.size(),storage.discover().size());
+        }
+    }
     @Test void immutableMetadataDoesNotApplyAResourceSizePolicyCeiling()throws Exception{
         try(var storage=new OcflResourceStorage(root,work)){
             var large=new ResourceStorage.Content(ID,NAME,2L*1024*1024*1024+1,"0".repeat(64));

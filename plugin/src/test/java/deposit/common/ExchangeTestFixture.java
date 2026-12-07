@@ -24,11 +24,11 @@ public final class ExchangeTestFixture {
         Files.createDirectories(directory);
         Path staged=directory.resolve("package.zip");
         Files.copy(archive,staged);
-        ExchangePackageIndex.build(staged,directory.resolve("content"),null,()->{});
+        ExchangePackageCodec.receive(staged,directory.resolve("content"),null,()->{});
         server.storage.admission.materialized(owner,server.storage.files.root,size);
         long expires=server.sessionTime()+86_400_000L;
-        var stage=Stage.open(id,actor,scope,"creating",owner.id,null,false,false,Long.MAX_VALUE)
-            .ready(grant,"receiving-upload",false,size,ResourceFiles.checksum(staged),expires,expires+900_000L);
+        var stage=Stage.open(id,actor,scope,"creating",owner.id,"zip",false,false,Long.MAX_VALUE)
+            .ready(grant,"receiving-upload",false,size,null,expires,expires+900_000L);
         server.storage.exchange.save(stage,"");
         return Map.of("packageId",id,"grant",grant);
     }

@@ -289,7 +289,7 @@ final class OperationAttemptService extends BaseService {
         // Receiving stage disposal leaves status and cancellation under the receiving policy.
         if(attempt.source()!=null&&attempt.source().receivingUpload())return;
         if(!Set.of("COMMITTED","COMPLETED_NO_DOMAIN_WRITE").contains(attempt.state())
-                || !Set.of("deposit.import.analyze","deposit.import.rows","deposit.import.dataByPattern","deposit.import.apply").contains(attempt.procedure()))
+                || !Set.of("deposit.import.rows","deposit.import.dataByPattern","deposit.import.apply").contains(attempt.procedure()))
             checkSource(attempt,true);
     }
 
@@ -398,7 +398,12 @@ final class OperationAttemptService extends BaseService {
 
     private Source bindSource(String procedure, String scope, Map<String,Object> request) {
         return switch (procedure) {
-            case "deposit.import.analyze", "deposit.import.cloneNamespace" ->
+            case "deposit.import.cloneNamespace" -> {
+                var source=new LinkedHashMap<>(ValueCodec.map(request.get("source")));
+                source.remove("name");
+                yield bindExchange(scope,source);
+            }
+            case "deposit.import.exchange" ->
                 bindExchange(scope,ValueCodec.map(request.get("source")));
             case "deposit.import.apply" -> {
                 var plan=c.server.storage.importPlans.plan(RequestContext.uuid(request.get("planId")));

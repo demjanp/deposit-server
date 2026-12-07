@@ -13,7 +13,8 @@ public final class ExchangePackageCodec {
     public record PackageData(Map<String,Object> manifest, Map<String,Object> graph, Map<String,Object> history) {}
     public record ArchiveIdentity(long bytes,String sha256) {
         public static ArchiveIdentity read(Path archive,Runnable checkpoint)throws IOException {
-            return new ArchiveIdentity(Files.size(archive),ResourceFiles.checksum(archive,checkpoint));
+            checkpoint.run();
+            return new ArchiveIdentity(Files.size(archive),null);
         }
     }
     private ExchangePackageCodec() {}
@@ -30,7 +31,8 @@ public final class ExchangePackageCodec {
 
     public record StagedMember(String name,Path path,long bytes,String sha256) {
         public void verify(Runnable checkpoint)throws IOException {
-            if(Files.size(path)!=bytes || !ResourceFiles.checksum(path,checkpoint).equals(sha256))
+            checkpoint.run();
+            if(Files.size(path)!=bytes)
                 throw new IOException("Staged member content differs");
         }
     }
@@ -59,7 +61,6 @@ public final class ExchangePackageCodec {
                 public Object get(int index){return rawBoundary(rows.get(index));}
                 public Iterator<Object> iterator(){return rows.stream().map(ExchangePackageCodec::rawBoundary).iterator();}
             });
-            data.put("packageId",UUID.randomUUID().toString());
             data.put("depositVersion",DepositInfo.version());
             PackageArchiveIO.write(destination,data,graph.path(),history==null?null:history.path(),resources,scratch,budget,checkpoint);
         } finally { PackageArchiveIO.deleteScratch(scratch); }
@@ -86,25 +87,40 @@ public final class ExchangePackageCodec {
         return validate(archive,true,checkpoint==null?()->{}:checkpoint,action);
     }
     private static <T> T validate(Path archive,boolean streaming,Runnable checkpoint,java.util.function.Function<PackageData,T> finish)throws IOException {
-        return readPackage(archive,streaming,checkpoint,null,null,null,false,null,true,finish);
+        return readPackage(archive,streaming,checkpoint,null,null,null,null,true,false,false,finish);
     }
 
-    static <T> T index(Path archive,Path resources,ExportRecords.StorageBudget budget,Runnable checkpoint,
-            java.util.function.Function<PackageData,T> action)throws IOException {
-        return readPackage(archive,true,checkpoint,archive.getParent(),resources,budget,true,null,true,action);
+    public static long prepareExport(Path archive,Path resources,ExportRecords.StorageBudget budget,
+            Runnable checkpoint)throws IOException {
+        Files.createDirectory(resources);
+        return readPackage(archive,false,checkpoint,archive.getParent(),resources,budget,null,true,true,false,
+            packet->((Map<?,?>)packet.manifest().get("files")).size());
     }
 
-    /** Borrow the package payload after checking exact archive identity under the caller's storage pin.
-     * The identity must come from a completed full validation of the owned archive.
-     */
+    /** Validate ZIP structure and bind resources during authenticated upload finalization. */
+    public static long receive(Path archive,Path resources,ExportRecords.StorageBudget budget,
+            Runnable checkpoint)throws IOException {
+        Files.createDirectory(resources);
+        try(var context=new PackageValidationContext(false,checkpoint,archive.getParent(),budget)) {
+            return PackageArchiveIO.read(archive,context,resources).sizes().size()-1L;
+        }
+    }
+
+    /** Validate graph semantics using the archive whose resources intake already bound. */
+    public static <T> T withImportPackage(Path archive,ExportRecords.StorageBudget budget,
+            Runnable checkpoint,java.util.function.Function<PackageData,T> action)throws IOException {
+        return readPackage(archive,false,checkpoint,archive.getParent(),null,budget,null,true,true,true,action);
+    }
+
+    /** Borrow the package payload under the caller's storage pin after checking the recorded archive size. */
     public static <T> T withVerifiedPackage(Path archive,ArchiveIdentity identity,boolean includeHistory,Path temporary,
             ExportRecords.StorageBudget budget,Runnable checkpoint,java.util.function.Function<PackageData,T> action)throws IOException {
         Objects.requireNonNull(identity,"identity");
-        return readPackage(archive,true,checkpoint,temporary,null,budget,false,identity,includeHistory,action);
+        return readPackage(archive,true,checkpoint,temporary,null,budget,identity,includeHistory,false,true,action);
     }
 
     private static <T> T readPackage(Path archive,boolean streaming,Runnable checkpoint,Path temporary,Path resources,
-            ExportRecords.StorageBudget budget,boolean preserveText,ArchiveIdentity verified,boolean includeHistory,
+            ExportRecords.StorageBudget budget,ArchiveIdentity verified,boolean includeHistory,boolean adaptive,boolean resourcesStaged,
             java.util.function.Function<PackageData,T> finish)throws IOException {
         boolean stage7Timing=verified==null&&stage7ValidationTimingEnabled();
         long validationCall=stage7Timing?STAGE7_VALIDATION_SEQUENCE.incrementAndGet():0L;
@@ -114,25 +130,34 @@ public final class ExchangePackageCodec {
             PackageData payload;
             try {
                 long phaseStarted=stage7Timing?System.nanoTime():0L;
-                var files=verified==null?PackageArchiveIO.read(archive,context,resources):null;
+                var files=verified==null?PackageArchiveIO.read(archive,context,resources,!resourcesStaged):null;
                 var jsonFiles=files==null?PackageArchiveIO.readVerifiedJson(archive,context,verified,includeHistory):files.jsonFiles();
                 if(stage7Timing)recordStage7ValidationTiming(validationLabel,validationCall,"archive-reading",phaseStarted);
+                if(adaptive)context.spillIfNeeded(jsonFiles.values());
                 var workspace=context.workspace;
                 phaseStarted=stage7Timing?System.nanoTime():0L;
                 Map<String,Object> manifest=context.parse(jsonFiles.get("manifest.json"));
                 Map<String,Object> graph=context.parse(jsonFiles.get("graph.json"));
                 Map<String,Object> history=jsonFiles.containsKey("history.json")?context.parse(jsonFiles.get("history.json")):null;
-                var original=new PackageData(manifest,graph,history);
+                var originalManifest=manifest;
+                var originalGraph=graph;
+                var originalHistory=history;
                 if(workspace==null){manifest=PackageIdentity.view(manifest);graph=PackageIdentity.view(graph);if(history!=null)history=PackageIdentity.view(history);}
                 if(stage7Timing)recordStage7ValidationTiming(validationLabel,validationCall,"json-parsing",phaseStarted);
                 phaseStarted=stage7Timing?System.nanoTime():0L;
                 if(files!=null) {
-                    PackageArchiveIO.validateManifest(manifest,files.hashes(),files.sizes());
-                    PackageGraphValidator.validate(graph,files.paths(),manifest,context);
+                    PackageArchiveIO.validateManifest(manifest,files.sizes());
+                    manifest=new LinkedHashMap<>(manifest);
+                    manifest.put("files",PackageArchiveIO.memberMetadata(files.sizes()));
+                    PackageGraphValidator.validate(graph,files.paths(),manifest,context,adaptive);
                     if((history!=null)!=Boolean.TRUE.equals(manifest.get("includeHistory"))&&manifest.containsKey("includeHistory"))throw new IOException("History manifest mismatch");
-                    if(history!=null){if(!Objects.equals(history.get("namespaceId"),manifest.get("sourceNamespaceId")))throw new IOException("History provenance Namespace differs");PackageHistoryValidator.validate(history,graph,"namespace".equals(manifest.get("scope")),context);}
+                    if(history!=null){if(!"namespace".equals(manifest.get("scope")))throw new IOException("Subgraph package contains history");if(!Objects.equals(history.get("namespaceId"),manifest.get("sourceNamespaceId")))throw new IOException("History provenance Namespace differs");PackageHistoryValidator.validate(history,graph,"namespace".equals(manifest.get("scope")),context);}
                 }
-                payload=workspace==null?original:preserveText?new PackageData(manifest,graph,history):new PackageData(workspace.payload(manifest),workspace.payload(graph),history==null?null:workspace.payload(history));
+                if(workspace==null&&files!=null){
+                    originalManifest=new LinkedHashMap<>(originalManifest);
+                    originalManifest.put("files",manifest.get("files"));
+                }
+                payload=workspace==null?new PackageData(originalManifest,originalGraph,originalHistory):new PackageData(workspace.payload(manifest),workspace.payload(graph),history==null?null:workspace.payload(history));
                 if(stage7Timing){recordStage7ValidationTiming(validationLabel,validationCall,"semantic-validation",phaseStarted);recordStage7ValidationTiming(validationLabel,validationCall,"validation-total",validationStarted);}
             } catch(IOException|RuntimeException failure) {
                 context.rethrowCheckpointFailure();

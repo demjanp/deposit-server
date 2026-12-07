@@ -2663,7 +2663,7 @@
     "invocationOwner": "Store"
   },
   {
-    "name": "deposit.import.analyze",
+    "name": "deposit.import.exchange",
     "args": [
       {
         "name": "source",
@@ -2683,7 +2683,7 @@
     ],
     "output": "data",
     "mode": "WRITE",
-    "scope": "operational",
+    "scope": "namespace",
     "action": true,
     "tokenIndex": 2,
     "resultColumns": {
@@ -3471,116 +3471,6 @@
     "invocationOwner": "Client",
     "tracked": "always",
     "cancellable": true
-  },
-  {
-    "name": "deposit.exchange.inspect",
-    "args": [
-      {
-        "name": "packageId",
-        "type": "String",
-        "binding": "packageId"
-      },
-      {
-        "name": "grant",
-        "type": "String",
-        "binding": "grant"
-      }
-    ],
-    "output": "data",
-    "mode": "READ",
-    "scope": "server",
-    "action": false,
-    "tokenIndex": 2,
-    "resultColumns": {
-      "data": "Map<String,Object>"
-    },
-    "batchEligible": false,
-    "invocationOwner": "Client"
-  },
-  {
-    "name": "deposit.exchange.memberPage",
-    "args": [
-      {
-        "name": "packageId",
-        "type": "String",
-        "binding": "packageId"
-      },
-      {
-        "name": "grant",
-        "type": "String",
-        "binding": "grant"
-      },
-      {
-        "name": "leaseId",
-        "type": "String",
-        "binding": "leaseId"
-      },
-      {
-        "name": "cursor",
-        "type": "Map<String,Object>",
-        "binding": "cursor"
-      },
-      {
-        "name": "limit",
-        "type": "Long",
-        "binding": "limit"
-      }
-    ],
-    "output": "data",
-    "mode": "READ",
-    "scope": "server",
-    "action": false,
-    "tokenIndex": 5,
-    "resultColumns": {
-      "data": "Map<String,Object>"
-    },
-    "batchEligible": false,
-    "invocationOwner": "Client"
-  },
-  {
-    "name": "deposit.exchange.graphPage",
-    "args": [
-      {
-        "name": "packageId",
-        "type": "String",
-        "binding": "packageId"
-      },
-      {
-        "name": "grant",
-        "type": "String",
-        "binding": "grant"
-      },
-      {
-        "name": "leaseId",
-        "type": "String",
-        "binding": "leaseId"
-      },
-      {
-        "name": "collection",
-        "type": "String",
-        "binding": "collection"
-      },
-      {
-        "name": "cursor",
-        "type": "Map<String,Object>",
-        "binding": "cursor"
-      },
-      {
-        "name": "limit",
-        "type": "Long",
-        "binding": "limit"
-      }
-    ],
-    "output": "data",
-    "mode": "READ",
-    "scope": "server",
-    "action": false,
-    "tokenIndex": 6,
-    "resultColumns": {
-      "data": "Map<String,Object>"
-    },
-    "batchEligible": false,
-    "invocationOwner": "Client"
   },
   {
     "name": "deposit.exchange.readChunk",

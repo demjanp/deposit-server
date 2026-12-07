@@ -3,6 +3,8 @@ package deposit.repository;
 import deposit.common.*;
 import deposit.repository.ResourceTransferStore.Transfer;
 import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.nio.file.*;
 import java.nio.file.Path;
 import java.io.*;
@@ -70,7 +72,7 @@ public final class ResourceRepository {
         return candidates;
     }
 
-    /** Publish the completed graph identity after the caller has verified publication. */
+    /** Register a completed graph identity after the caller has published the content. */
     public Node complete(String ns,String filename,String mediaType,ResourceStorage.Content content,String actor,ZonedDateTime timestamp){
         Node owner=core.namespace(ns);
         if(owner==null)throw ExceptionHandler.fail("NOT_FOUND","Resource Namespace not found");
@@ -144,8 +146,13 @@ public final class ResourceRepository {
     public void changed(Node resource){orphan(resource);}
     /** Internal authority for resources created by one materialization, never a public access grant. */
     public ImportedResources beginImport(String namespace,String actor,StorageAdmission.Reservation reservation,Set<String> createdIds){
+        return beginImport(namespace,actor,reservation,createdIds,Integer.MAX_VALUE);
+    }
+
+    public ImportedResources beginImport(String namespace,String actor,StorageAdmission.Reservation reservation,
+            Set<String> createdIds,int resourceCount){
         requireImportWriter(namespace,actor);
-        return new ImportedResources(this,namespace,actor,reservation,createdIds);
+        return new ImportedResources(this,namespace,actor,reservation,createdIds,resourceCount);
     }
     private void requireImportWriter(String namespace,String actor) {
         ((InternalTransaction)tx).kernelTransaction().assertOpen();
@@ -153,36 +160,200 @@ public final class ResourceRepository {
         if(core.namespace(namespace)==null||!("owner".equals(role)||"editor".equals(role)))throw ExceptionHandler.fail("FORBIDDEN","Import requires destination write authority");
     }
     public static final class ImportedResources implements AutoCloseable {
+        public record Source(Path path,String filename,String mediaType,long bytes,String checksum) {}
+        private record Batch(List<ResourceStorage.ImportFile> files,long bytes) {}
+        private static final int PUBLICATION_BATCH=1024;
+        private static final long PUBLICATION_CREDIT=8L*1024*1024;
         private final ResourceRepository owner;
         private final String namespace,actor;
         private final StorageAdmission.Reservation reservation;
         private final Set<String> createdIds;
+        private final Deque<String> reservedIds=new ArrayDeque<>();
+        private final List<Batch> scheduled=new ArrayList<>();
+        private final AtomicBoolean stop=new AtomicBoolean();
+        private ExecutorService writer;
+        private Future<?> publication;
+        private int remaining;
+        private long available,pending;
         private boolean closed,publicationStarted,publicationFailed;
-        private ImportedResources(ResourceRepository owner,String namespace,String actor,StorageAdmission.Reservation reservation,Set<String> createdIds){this.owner=owner;this.namespace=namespace;this.actor=actor;this.reservation=reservation;this.createdIds=createdIds;}
+        private ImportedResources(ResourceRepository owner,String namespace,String actor,StorageAdmission.Reservation reservation,
+                Set<String> createdIds,int resourceCount){
+            this.owner=owner;this.namespace=namespace;this.actor=actor;this.reservation=reservation;this.createdIds=createdIds;
+            remaining=resourceCount;
+        }
         private void scope(ResourceRepository repository,String destination,String writer) {
             if(closed||repository.tx!=owner.tx||!namespace.equals(destination)||!actor.equals(writer))throw ExceptionHandler.fail("FORBIDDEN","Imported resource authority is outside its scope");
             repository.requireImportWriter(destination,writer);
         }
         /** Creates and registers a fresh identity; existing resources cannot be registered. */
         public String create(Path staged,String filename,String mediaType,long bytes,String checksum,ZonedDateTime timestamp)throws IOException {
+            return createBatch(List.of(new Source(staged,filename,mediaType,bytes,checksum)),timestamp).getFirst();
+        }
+
+        public List<String> createBatch(List<Source> sources,ZonedDateTime timestamp)throws IOException {
+            Batch batch=prepareBatch(sources);
+            var kernel=((InternalTransaction)owner.tx).kernelTransaction();
+            publishBatch(batch,kernel::assertOpen);
+            owner.server.storagePoint("import-publication-after");
+            return registerBatch(sources,batch,timestamp);
+        }
+
+        /** Reserve the physical identities and create their still-uncommitted graph records. */
+        public List<String> scheduleBatch(List<Source> sources,ZonedDateTime timestamp)throws IOException {
+            Batch batch=prepareBatch(sources);
+            scheduled.add(batch);
+            return registerBatch(sources,batch,timestamp);
+        }
+
+        private Batch prepareBatch(List<Source> sources)throws IOException {
             scope(owner,namespace,actor);
-            if(Files.size(staged)!=bytes||!checksum.equals(ResourceFiles.checksum(staged)))throw ExceptionHandler.fail("RESOURCE_CORRUPT","Package resource content changed");
-            String id=UUID.randomUUID().toString(),stored=ResourceFiles.filename(filename,checksum);
-            owner.lock(id);
-            if(owner.location(id)!=null||owner.completed(id)!=null)throw new IllegalStateException("Fresh resource identity already exists");
-            var content=new ResourceStorage.Content(id,stored,bytes,checksum);if(reservation==null)throw new IOException("Import publication has no storage admission");publicationStarted=true;try{owner.publish(content,staged,reservation);}catch(IOException|RuntimeException failure){publicationFailed=true;throw failure;}
-            owner.complete(namespace,filename,mediaType,content,actor,timestamp);
-            createdIds.add(id);
-            return id;
+            if(reservation==null)throw new IOException("Import publication has no storage admission");
+            var files=new ArrayList<ResourceStorage.ImportFile>(sources.size());
+            long bytes=0;
+            for(var source:sources){
+                String id=nextIdentity(),stored=ResourceFiles.filename(source.filename(),source.checksum());
+                var content=new ResourceStorage.Content(id,stored,source.bytes(),source.checksum());
+                files.add(new ResourceStorage.ImportFile(content,source.path()));
+                bytes=Math.addExact(bytes,source.bytes());
+            }
+            return new Batch(files,bytes);
+        }
+
+        public void startPublication() {
+            if(scheduled.isEmpty())return;
+            publicationStarted=true;
+            writer=Executors.newSingleThreadExecutor(Thread.ofVirtual().factory());
+            publication=writer.submit(()->{
+                for(var batch:scheduled)publishBatch(batch,()->{
+                    if(stop.get())throw new CancellationException("Import publication cancelled");
+                });
+                return null;
+            });
+        }
+
+        private void publishBatch(Batch batch,Runnable checkpoint)throws IOException {
+            checkpoint.run();
+            try{
+                try{reservePublication(batch.bytes());}
+                catch(StorageAdmission.StoragePressureException pressure){
+                    if(batch.files().size()==1)throw pressure;
+                    for(var file:batch.files())publishBatch(new Batch(List.of(file),file.content().bytes()),checkpoint);
+                    return;
+                }
+                publicationStarted=true;
+                owner.storage.publishImportedBatch(batch.files(),checkpoint);
+                available-=batch.bytes();
+                pending+=batch.bytes();
+                if(pending>=PUBLICATION_CREDIT)settlePublication();
+            }
+            catch(IOException|RuntimeException failure){publicationFailed=true;throw failure;}
+        }
+        private List<String> registerBatch(List<Source> sources,Batch batch,ZonedDateTime timestamp) {
+            var ids=new ArrayList<String>(sources.size());
+            for(int i=0;i<sources.size();i++){
+                var source=sources.get(i);var content=batch.files().get(i).content();
+                owner.complete(namespace,source.filename(),source.mediaType(),content,actor,timestamp);
+                createdIds.add(content.resourceId());
+                ids.add(content.resourceId());
+            }
+            return ids;
+        }
+        private String nextIdentity()throws IOException {
+            if(remaining<=0)throw new IOException("Import resource count exceeded");
+            var state=owner.server.state(((InternalTransaction)owner.tx).kernelTransaction());
+            if(reservedIds.isEmpty()){
+                int count=state.operationClaimed?Math.min(PUBLICATION_BATCH,remaining):1;
+                var ids=new ArrayList<String>(count);
+                for(int i=0;i<count;i++){
+                    state.kernel.assertOpen();
+                    String id=UUID.randomUUID().toString();
+                    owner.server.holdStorage(state,id);
+                    if(owner.completed(id)!=null||owner.storage.exists(id))
+                        throw new IOException("Fresh resource identity already exists");
+                    ids.add(id);
+                }
+                if(owner.server.storage.transfers.hasAnyResource(ids))
+                    throw new IOException("Fresh resource identity already has a transfer record");
+                if(state.operationClaimed){
+                    var operation=state.operationKey();
+                    var intent=owner.server.storage.admission.acquire(StorageAdmission.IMPORT_PUBLICATION,
+                        UUID.randomUUID().toString(),operation.id(),"immutable-import-write",Map.of(owner.files.root,0L),
+                        Json.map("actorId",operation.actor(),"receiptScope",operation.scope(),"resourceIds",ids));
+                    boolean[] committed={false};
+                    state.afterCommit.add(()->committed[0]=true);
+                    state.release.add(()->{
+                        if(committed[0])try{owner.server.storage.admission.closeIfPresent(intent.id);}
+                        catch(IOException|RuntimeException failure){owner.server.storage.diagnostic="Committed OCFL intent cleanup pending";}
+                    });
+                }
+                reservedIds.addAll(ids);
+            }
+            remaining--;
+            return reservedIds.removeFirst();
+        }
+        private void reservePublication(long bytes)throws IOException {
+            long needed=publicationPeak(bytes);
+            if(needed<=available)return;
+            settlePublication();
+            long addition=Math.max(PUBLICATION_CREDIT,needed-available);
+            try{owner.growPublication(reservation,addition);}
+            catch(StorageAdmission.StoragePressureException pressure){
+                addition=needed-available;
+                owner.growPublication(reservation,addition);
+            }
+            available=Math.addExact(available,addition);
+        }
+        private void settlePublication()throws IOException {
+            if(pending>0){
+                owner.server.storage.admission.materialized(reservation,owner.files.root,pending);
+                pending=0;
+            }
+        }
+        public void finishPublication()throws IOException {
+            if(publicationStarted)try{
+                awaitPublication();
+                owner.storage.assertWorkClean();
+                settlePublication();
+                if(available>0){
+                    owner.server.storage.admission.release(reservation,Map.of(owner.files.root,available));
+                    available=0;
+                }
+            }
+            catch(IOException|RuntimeException failure){publicationFailed=true;throw failure;}
+        }
+        private void awaitPublication()throws IOException {
+            if(publication==null)return;
+            var kernel=((InternalTransaction)owner.tx).kernelTransaction();
+            try{
+                for(;;){
+                    kernel.assertOpen();
+                    try{publication.get(100,TimeUnit.MILLISECONDS);return;}
+                    catch(TimeoutException pending){}
+                }
+            }catch(ExecutionException failure){
+                if(failure.getCause() instanceof IOException io)throw io;
+                throw new IOException("Import publication failed",failure.getCause());
+            }catch(InterruptedException interrupted){
+                Thread.currentThread().interrupt();
+                throw new InterruptedIOException("Import publication cancelled");
+            }
         }
         private Node resolve(ResourceRepository repository,Node descriptor,String id,String writer) {
             scope(repository,(String)descriptor.getProperty("namespaceId"),writer);
             if(!createdIds.contains(id))throw ExceptionHandler.fail("FORBIDDEN","Resource was not created by this import");
-            repository.lock(id);Node resource=repository.resource(namespace,id);
-            if(resource==null||!actor.equals(resource.getProperty("createdBy",null)))throw ExceptionHandler.fail("RESOURCE_CORRUPT","Imported resource identity changed");
-            repository.verifyCompleted(resource);return resource;
+            Node resource=repository.resource(namespace,id);
+            if(resource==null||!actor.equals(resource.getProperty("createdBy",null))
+                    ||!"ready".equals(resource.getProperty("state",null)))
+                throw ExceptionHandler.fail("RESOURCE_CORRUPT","Imported resource identity changed");
+            return resource;
         }
-        @Override public void close(){closed=true;}
+        @Override public void close(){
+            closed=true;
+            if(writer!=null){
+                stop.set(true);
+                writer.close();
+            }
+        }
         public boolean publicationFailed(){return publicationFailed;}
         public boolean publicationStarted(){return publicationStarted;}
     }
@@ -209,13 +380,18 @@ public final class ResourceRepository {
     public ResourceStorage.Content content(Node loc){return new ResourceStorage.Content(CoreRepository.id(loc),text(loc,"storedFilename"),number(loc,"bytes",0),text(loc,"checksum"));}
     public ResourceStorage.Content verify(Node loc){try{var value=content(loc);storage.verify(value);return value;}catch(IOException e){throw ExceptionHandler.fail("RESOURCE_CORRUPT","Resource content unavailable");}}
     public ResourceStorage.Content verifyCompleted(Node resource){
+        ResourceStorage.Content expected=completedContent(resource);
+        try{storage.verify(expected);return expected;}
+        catch(IOException failure){throw ExceptionHandler.fail("RESOURCE_CORRUPT","Resource content unavailable");}
+    }
+    public ResourceStorage.Content completedContent(Node resource){
         if(resource==null||!"ready".equals(resource.getProperty("state",null))||resource.hasProperty("deleting")
             ||!(resource.getProperty("bytes",null) instanceof Number bytes)||bytes.longValue()<0
             ||!(resource.getProperty("checksum",null) instanceof String checksum)||!checksum.matches("[0-9a-f]{64}"))
             throw ExceptionHandler.fail("RESOURCE_CORRUPT","Completed resource unavailable");
         for(String property:List.of("filename","storedFilename","mediaType"))
             if(!(resource.getProperty(property,null) instanceof String))throw ExceptionHandler.fail("RESOURCE_CORRUPT","Missing completed resource metadata");
-        return verify(resource);
+        return content(resource);
     }
     public void growPublication(StorageAdmission.Reservation reservation,long bytes)throws IOException{
         // This reservation can also carry credit for later staged resources. Publication
@@ -226,12 +402,10 @@ public final class ResourceRepository {
     /** Publish only after capacity was prepared in the operation's existing reservation. */
     public void publish(ResourceStorage.Content content,Path staged,StorageAdmission.Reservation reservation)throws IOException{
         if(storage.exists(content.resourceId())){storage.verify(content);return;}
-        final long peak;
-        try{peak=Math.multiplyExact(content.bytes(),2L);}catch(ArithmeticException overflow){throw new IOException("OCFL publication capacity is not representable",overflow);}
         // The pinned OCFL 2.2.3 updater first copies the input into its work directory,
         // then installs the immutable object in the OCFL root. Reserve both payload
         // writes on the resolved filesystem before calling it.
-        growPublication(reservation,peak);
+        growPublication(reservation,publicationPeak(content.bytes()));
         var state=server.state(((InternalTransaction)tx).kernelTransaction());
         if(state.operationClaimed){
             state.kernel.assertOpen();
@@ -249,6 +423,10 @@ public final class ResourceRepository {
         storage.assertWorkClean();
         server.storage.admission.materialized(reservation,files.root,content.bytes());
         server.storage.admission.release(reservation,Map.of(files.root,content.bytes()));
+    }
+    private static long publicationPeak(long bytes)throws IOException {
+        try{return Math.multiplyExact(bytes,2L);}
+        catch(ArithmeticException overflow){throw new IOException("OCFL publication capacity is not representable",overflow);}
     }
     public Map<String,Object> info(Node r){String url=server.downloadPublicBaseUrl==null?null:ResourceLinkEncoder.url(server.downloadPublicBaseUrl,(String)r.getProperty("namespaceId"),CoreRepository.id(r));return Json.map("resourceId",CoreRepository.id(r),"filename",r.getProperty("filename"),"storedFilename",r.getProperty("storedFilename"),"downloadUrl",url,"bytes",r.getProperty("bytes"),"checksum",r.getProperty("checksum"),"mediaType",r.getProperty("mediaType"),"state",r.getProperty("state"));}
     public void expire(String id) {

@@ -87,8 +87,10 @@ public final class ImportWriteBudget {
         reserveGraph(graph,null);
     }
     public void reserveGraph(Map<String,Object> graph,Set<String> currentResourceIds) {
+        long databaseTotal=0,logTotal=0;
         for(var category:graph.entrySet())if(category.getValue() instanceof List<?> rows){
             for(Object row:rows){
+                if(context.state.kernel!=null)context.state.kernel.assertOpen();
                 if(category.getKey().equals("resources")&&currentResourceIds!=null
                     &&row instanceof Map<?,?> resource&&!currentResourceIds.contains(resource.get("id")))continue;
                 long bytes=serializedBytes(row);
@@ -98,9 +100,11 @@ public final class ImportWriteBudget {
                     Math.multiplyExact((long)relationships,RELATIONSHIP_AND_INDEX_ESTIMATE)));
                 long log=checkedAdd(Math.multiplyExact(bytes,LOG_IMAGE_COPIES),checkedAdd(Math.multiplyExact((long)nodes,NODE_AND_LOG_COMMAND_ESTIMATE),
                     Math.multiplyExact((long)relationships,RELATIONSHIP_AND_LOG_COMMAND_ESTIMATE)));
-                reserve(database,log);
+                databaseTotal=checkedAdd(databaseTotal,database);
+                logTotal=checkedAdd(logTotal,log);
             }
         }
+        reserve(databaseTotal,logTotal);
     }
 
     /** Reserve one exact history record and its ownership/retention edges before writing it. */

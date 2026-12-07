@@ -7,7 +7,7 @@ import java.util.UUID;
 
 /** Bounded free-space commitments for sequential Exchange scratch writes. */
 final class ExchangeBudget implements ExportRecords.StorageBudget,AutoCloseable {
-    private static final long BLOCK=64*1024;
+    static final long BLOCK=8L*1024*1024;
     private final RequestContext c;
     private final StorageAdmission admission;
     private final StorageAdmission.Reservation reservation;
@@ -22,8 +22,14 @@ final class ExchangeBudget implements ExportRecords.StorageBudget,AutoCloseable 
 
     @Override public void reserve(long bytes)throws IOException {
         if(available>=bytes)return;
+        settle();
         long addition=Math.max(BLOCK,bytes-available);
-        admission.grow(reservation,Map.of(c.server.storage.files.root,addition));
+        try {
+            admission.grow(reservation,Map.of(c.server.storage.files.root,addition));
+        } catch(StorageAdmission.StoragePressureException pressure) {
+            addition=bytes-available;
+            admission.grow(reservation,Map.of(c.server.storage.files.root,addition));
+        }
         available=Math.addExact(available,addition);
     }
 
@@ -31,7 +37,11 @@ final class ExchangeBudget implements ExportRecords.StorageBudget,AutoCloseable 
         if(bytes>available)throw new IOException("Exchange write exceeded its disk reservation");
         available-=bytes;
         materialized=Math.addExact(materialized,bytes);
-        if(materialized>=BLOCK) {
+        if(materialized>=BLOCK)settle();
+    }
+
+    private void settle()throws IOException {
+        if(materialized>0) {
             admission.materialized(reservation,c.server.storage.files.root,materialized);
             materialized=0;
         }

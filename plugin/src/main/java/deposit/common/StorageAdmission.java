@@ -24,6 +24,7 @@ import java.util.concurrent.locks.ReentrantLock;
 
 /** Dynamic future-space commitments shared by all Server storage writers. */
 public final class StorageAdmission implements AutoCloseable {
+    public static final String IMPORT_PUBLICATION="ocfl-import-publication";
     private static final int MAX_RECORD_BYTES=64*1024;
     private static final long BOOKKEEPING_BYTES=MAX_RECORD_BYTES;
     private final Path root,directory;
@@ -125,7 +126,7 @@ public final class StorageAdmission implements AutoCloseable {
             for(var reservation:reservations.values()){
                 if(Objects.equals(operationId,reservation.operationId)&&actor.equals(reservation.writeIntent.get("actorId"))
                         && scope.equals(reservation.writeIntent.get("receiptScope"))
-                        && java.util.Set.of("ocfl-publication","tabular-load","import-plan","export-scratch",
+                        && java.util.Set.of("ocfl-publication",IMPORT_PUBLICATION,"tabular-load","import-plan","export-scratch",
                             "exchange-stage","import-apply","import-write","tabular-export").contains(reservation.ownerKind))return true;
             }
             return false;
@@ -137,7 +138,9 @@ public final class StorageAdmission implements AutoCloseable {
         try {
             return reservations.values().stream().anyMatch(reservation ->
                 "maintenance-prune".equals(reservation.ownerKind) && item.equals(reservation.ownerId)
-                || "ocfl-publication".equals(reservation.ownerKind) && resource.equals(reservation.ownerId));
+                || "ocfl-publication".equals(reservation.ownerKind) && resource.equals(reservation.ownerId)
+                || IMPORT_PUBLICATION.equals(reservation.ownerKind)
+                    && reservation.writeIntent.get("resourceIds") instanceof List<?> ids && ids.contains(resource));
         } finally { stateLock.unlock(); }
     }
 

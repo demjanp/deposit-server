@@ -222,8 +222,9 @@ public final class DepositAPI extends BaseAPI {
  public Stream<PublicResults.DataRow> p104(@Name("rootIds") List<String> a0,@Name("options") Map<String,Object> a1,@Name("token") String token,@Name(value="operationId", defaultValue="null") Object operationId) { return invokePublic(token,"deposit.get.data",Arrays.asList(a0,a1),operationId).map(PublicResults::data); }
  @Procedure(name="deposit.get.namespaceData",mode=Mode.WRITE)
  public Stream<PublicResults.DataRow> p105(@Name("options") Map<String,Object> a0,@Name("token") String token,@Name(value="operationId", defaultValue="null") Object operationId) { return invokePublic(token,"deposit.get.namespaceData",Arrays.asList(a0),operationId).map(PublicResults::data); }
- @Procedure(name="deposit.import.analyze",mode=Mode.WRITE)
- public Stream<PublicResults.DataRow> p108(@Name("source") Map<String,Object> a0,@Name("rules") Map<String,Object> a1,@Name("token") String token,@Name(value="operationId", defaultValue="null") Object operationId) { return invokePublic(token,"deposit.import.analyze",Arrays.asList(a0,a1),operationId).map(PublicResults::data); }
+ @Procedure(name="deposit.import.exchange",mode=Mode.WRITE)
+ public Stream<PublicResults.DataRow> importExchange(@Name("source") Map<String,Object> source,@Name("rules") Map<String,Object> rules,@Name("token") String token,@Name(value="operationId", defaultValue="null") Object operationId) { return invokePublic(token,"deposit.import.exchange",Arrays.asList(source,rules),operationId).map(PublicResults::data); }
+
  @Procedure(name="deposit.get.importPlan",mode=Mode.READ)
  public Stream<PublicResults.DataRow> p109(@Name("planId") String a0,@Name("token") String token) { return invokePublic(token,"deposit.get.importPlan",Arrays.asList(a0)).map(PublicResults::data); }
  @Procedure(name="deposit.get.importPlanMetadata",mode=Mode.READ)
@@ -282,18 +283,6 @@ public final class DepositAPI extends BaseAPI {
  @Procedure(name="deposit.exchange.abortUpload",mode=Mode.WRITE)
  public Stream<PublicResults.DataRow> exchangeAbortupload(@Name("uploadId") String uploadId, @Name("token") String token, @Name(value="operationId", defaultValue="null") Object operationId) {
   return invokePublic(token,"deposit.exchange.abortUpload",Arrays.asList(uploadId),operationId).map(PublicResults::data);
- }
- @Procedure(name="deposit.exchange.inspect",mode=Mode.READ)
- public Stream<PublicResults.DataRow> exchangeInspect(@Name("packageId") String packageId, @Name("grant") String grant, @Name("token") String token) {
-  return invokePublic(token,"deposit.exchange.inspect",Arrays.asList(packageId, grant),null).map(PublicResults::data);
- }
- @Procedure(name="deposit.exchange.memberPage",mode=Mode.READ)
- public Stream<PublicResults.DataRow> exchangeMemberpage(@Name("packageId") String packageId, @Name("grant") String grant, @Name("leaseId") String leaseId, @Name("cursor") Map<String,Object> cursor, @Name("limit") Long limit, @Name("token") String token) {
-  return invokePublic(token,"deposit.exchange.memberPage",Arrays.asList(packageId, grant, leaseId, cursor, limit),null).map(PublicResults::data);
- }
- @Procedure(name="deposit.exchange.graphPage",mode=Mode.READ)
- public Stream<PublicResults.DataRow> exchangeGraphpage(@Name("packageId") String packageId, @Name("grant") String grant, @Name("leaseId") String leaseId, @Name("collection") String collection, @Name("cursor") Map<String,Object> cursor, @Name("limit") Long limit, @Name("token") String token) {
-  return invokePublic(token,"deposit.exchange.graphPage",Arrays.asList(packageId, grant, leaseId, collection, cursor, limit),null).map(PublicResults::data);
  }
  @Procedure(name="deposit.exchange.readChunk",mode=Mode.READ)
  public Stream<PublicResults.DataRow> exchangeReadchunk(@Name("packageId") String packageId, @Name("grant") String grant, @Name("leaseId") String leaseId, @Name("member") String member, @Name("offset") Long offset, @Name("length") Long length, @Name("token") String token) {

@@ -55,20 +55,28 @@ final class ImportScratch implements AutoCloseable {
         }catch(SQLException failure){try{statement.close();}catch(SQLException suppressed){failure.addSuppressed(suppressed);}throw failure(failure);}finally{cursors.remove(this);}}
     }
     <T> Map<String,T> map(){return map(false);}
-    <T> Map<String,T> orderedMap(){return map(true);}
-    private <T> Map<String,T> map(boolean ordered){int bucket=nextMap++;return new AbstractMap<>(){
-        @SuppressWarnings("unchecked") public T get(Object key){if(!(key instanceof String))return null;var row=one("SELECT body FROM records WHERE bucket=? AND key=?",bucket,key);return row==null?null:(T)Json.sourceRecord((String)row.get("body")).get("value");}
-        public boolean containsKey(Object key){return key instanceof String&&one("SELECT 1 AS found FROM records WHERE bucket=? AND key=?",bucket,key)!=null;}
-        public T put(String key,T value){T previous=get(key);update("INSERT INTO records(bucket,key,body) VALUES(?,?,?) ON CONFLICT(bucket,key) DO UPDATE SET body=excluded.body",bucket,key,Json.write(Json.map("value",value)));return previous;}
-        public T remove(Object key){T previous=get(key);update("DELETE FROM records WHERE bucket=? AND key=?",bucket,key);return previous;}
-        public void clear(){update("DELETE FROM records WHERE bucket=?",bucket);}
-        public int size(){return (int)Math.min(Integer.MAX_VALUE,longSize());}
-        private long longSize(){return ((Number)one("SELECT count(*) AS n FROM records WHERE bucket=?",bucket).get("n")).longValue();}
-        public Set<Entry<String,T>> entrySet(){return new AbstractSet<>(){
+    <T> Index<T> orderedMap(){return map(true);}
+    <T> Index<T> orderedMap(boolean inMemory){return new Index<>(nextMap++,true,inMemory);}
+    private <T> Index<T> map(boolean ordered){return new Index<>(nextMap++,ordered,false);}
+    final class Index<T> extends AbstractMap<String,T> {
+        private final int bucket;
+        private final boolean ordered;
+        private final TreeMap<String,T> memory;
+        private Index(int bucket,boolean ordered,boolean inMemory){
+            this.bucket=bucket;this.ordered=ordered;memory=inMemory?new TreeMap<>():null;
+        }
+        @SuppressWarnings("unchecked") public T get(Object key){if(!(key instanceof String))return null;if(memory!=null)return memory.get(key);var row=one("SELECT body FROM records WHERE bucket=? AND key=?",bucket,key);return row==null?null:(T)Json.sourceRecord((String)row.get("body")).get("value");}
+        public boolean containsKey(Object key){return key instanceof String&&(memory!=null?memory.containsKey(key):one("SELECT 1 AS found FROM records WHERE bucket=? AND key=?",bucket,key)!=null);}
+        public T put(String key,T value){if(memory!=null){check();return memory.put(key,value);}T previous=get(key);store(key,value);return previous;}
+        void store(String key,T value){if(memory!=null){check();memory.put(key,value);}else update("INSERT INTO records(bucket,key,body) VALUES(?,?,?) ON CONFLICT(bucket,key) DO UPDATE SET body=excluded.body",bucket,key,Json.write(Json.map("value",value)));}
+        public T remove(Object key){if(memory!=null){check();return key instanceof String?memory.remove(key):null;}T previous=get(key);update("DELETE FROM records WHERE bucket=? AND key=?",bucket,key);return previous;}
+        public void clear(){if(memory!=null){check();memory.clear();}else update("DELETE FROM records WHERE bucket=?",bucket);}
+        public int size(){return memory!=null?memory.size():(int)Math.min(Integer.MAX_VALUE,((Number)one("SELECT count(*) AS n FROM records WHERE bucket=?",bucket).get("n")).longValue());}
+        public Set<Entry<String,T>> entrySet(){if(memory!=null)return Collections.unmodifiableMap(memory).entrySet();return new AbstractSet<>(){
             public int size(){return (int)Math.min(Integer.MAX_VALUE,((Number)one("SELECT count(*) AS n FROM records WHERE bucket=?",bucket).get("n")).longValue());}
             public Iterator<Entry<String,T>> iterator(){var rows=query(ordered?"SELECT key,body FROM records WHERE bucket=? ORDER BY key":"SELECT key,body FROM records WHERE bucket=? ORDER BY rowid",bucket);return new Iterator<>(){public boolean hasNext(){return rows.hasNext();}@SuppressWarnings("unchecked") public Entry<String,T> next(){var row=rows.next();return new SimpleImmutableEntry<>((String)row.get("key"),(T)Json.sourceRecord((String)row.get("body")).get("value"));}};}
         };}
-    };}
+    }
     Map<String,Object> assignments(){return new AbstractMap<>(){
         public Object get(Object key){var row=one("SELECT target FROM assignments WHERE source=?",key);return row==null?null:row.get("target");}
         public int size(){return (int)Math.min(Integer.MAX_VALUE,((Number)one("SELECT count(*) AS n FROM assignments").get("n")).longValue());}

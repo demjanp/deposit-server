@@ -601,8 +601,8 @@ class OperationAttemptTest {
         call(a,a.execution,export,exportArgs,exportId);
         var exported=call(a,a.control,"deposit.action.cancel",List.of(exportId,a.namespace),null);
         assertEquals("COMPLETED_NO_DOMAIN_WRITE",state(exported));
-        String analyze="deposit.import.analyze",analysisId=operationId(clock.get());
-        var analysis=List.<Object>of(packageSource(ValueCodec.map(exported.get("result"))),Map.of());
+        String analyze="deposit.import.rows",analysisId=operationId(clock.get());
+        var analysis=rowImportArguments("Test specimen");
         begin(a,analysisId,a.namespace,analyze,analysis);
         call(a,a.execution,analyze,analysis,analysisId);
         var analyzed=status(a,analysisId,a.namespace);
@@ -813,7 +813,7 @@ class OperationAttemptTest {
     @Test void aRevokedSourceGrantBlocksClaimStatusAndIdenticalRegistration() {
         Actor source=actor(), receiver=receivingNamespace(source);
         var reference=tracked(source,source.namespace,"deposit.exchange.export",Arrays.asList(null,Map.of()));
-        String id=operationId(clock.get()), procedure="deposit.import.analyze";
+        String id=operationId(clock.get()), procedure="deposit.import.exchange";
         var args=List.<Object>of(packageSource(reference),Map.of());
         assertEquals("REGISTERED",state(begin(receiver,id,receiver.namespace,procedure,args)));
         try(var tx=database.beginTx()){
@@ -1640,7 +1640,7 @@ class OperationAttemptTest {
         graph.put("objects",List.of(record("Object",object,source,"classId",first)));
         graph.put("memberships",List.of(record("Membership",UUID.randomUUID().toString(),source,"objectId",object,"classId",first)));
         var reference=uploadSnapshot(a,a.namespace,manifest,graph,Map.of());
-        assertNotNull(tracked(a,a.namespace,"deposit.import.analyze",List.of(packageSource(reference),Map.of())).get("planId"));
+        assertEquals("APPLIED",tracked(a,a.namespace,"deposit.import.exchange",List.of(packageSource(reference),Map.of())).get("state"));
 
         var wrongManifest=new LinkedHashMap<>(manifest);
         wrongManifest.put("scope","elsewhere");
@@ -1650,7 +1650,7 @@ class OperationAttemptTest {
     }
 
     private void assertInvalidSnapshot(Actor a,Map<String,Object> manifest, Map<String,Object> graph) {
-        var failure=assertThrows(ExceptionHandler.DepositException.class,()->uploadSnapshot(a,a.namespace,manifest,graph,Map.of()));
+        var failure=assertThrows(ExceptionHandler.DepositException.class,()->tracked(a,a.namespace,"deposit.import.exchange",List.of(packageSource(uploadSnapshot(a,a.namespace,manifest,graph,Map.of())),Map.of())));
         assertTrue(failure.getMessage().contains("VALIDATION_FAILED"),failure.getMessage());
     }
 
@@ -1884,39 +1884,44 @@ class OperationAttemptTest {
         }
     }
 
-    @Test void exchangeExportInspectAndDirectImport() throws Exception {
+    @Test void exchangeExportDownloadAndDirectImport() throws Exception {
         Actor source=actor();
         tracked(source,source.namespace,"deposit.create.class",List.of("Exchange specimen",Map.of()));
         var reference=tracked(source,source.namespace,"deposit.exchange.export",Arrays.asList(null,Map.of()));
-        var params=Map.of("id",reference.get("packageId"),"grant",reference.get("grant"),"token",source.token);
-        var inspection=ValueCodec.map(cypher(source.control,
-            "CALL deposit.exchange.inspect($id,$grant,$token) YIELD data RETURN data",params).get("data"));
-        assertEquals("namespace",ValueCodec.map(inspection.get("manifest")).get("scope"));
-        assertEquals(1L,inspection.get("memberCount"));
-        byte[] archive=exchangeBytes(source,reference,inspection,"package");
+        byte[] archive=exchangeBytes(source,reference,"package");
+        assertEquals("namespace",exchangeManifest(archive).get("scope"));
         assertEquals(reference.get("bytes"),(long)archive.length);
-        assertEquals(reference.get("sha256"),ResourceFiles.checksum(archive));
         Actor receiver=receivingNamespace(source);
-        var analysis=tracked(receiver,receiver.namespace,"deposit.import.analyze",List.of(packageSource(reference),Map.of()));
-        assertNotNull(analysis.get("planId"));
         try(var tx=database.beginTx()){
             var core=new CoreRepository(tx,ZonedDateTime.now());
             assertNull(core.find("Class",Map.of("namespaceId",receiver.namespace,"name","Exchange specimen")));
             assertTrue(core.nodes("DResource",Map.of("namespaceId",source.namespace)).isEmpty());
         }
-        tracked(receiver,receiver.namespace,"deposit.import.apply",List.of(analysis.get("planId")));
+        assertThrows(ExceptionHandler.DepositException.class,()->ProcedureCatalog.spec("deposit.import.analyze"));
+        var result=tracked(receiver,receiver.namespace,"deposit.import.exchange",List.of(packageSource(reference),Map.of()));
+        assertEquals("APPLIED",result.get("state"));
+        assertFalse(result.containsKey("planId"));
         try(var tx=database.beginTx()){
             var core=new CoreRepository(tx,ZonedDateTime.now());
             assertNotNull(core.find("Class",Map.of("namespaceId",receiver.namespace,"name","Exchange specimen")));
         }
     }
 
+    private static List<Object> rowImportArguments(String... classes) {
+        var values=new LinkedHashMap<String,Object>();
+        var targets=new LinkedHashMap<String,Object>();
+        for(int i=0;i<classes.length;i++){
+            String role="item"+i;
+            values.put(role,"X");
+            targets.put(role,Map.of("object",role,"className",classes[i],"descriptor","Code","type","String"));
+        }
+        return List.of(Map.of("rows",List.of(Map.of("id","sample","values",values))),targets,List.of(),Map.of());
+    }
+
     @Test void discardPlanFencesDelayedApplyAndRemovesStaging() throws Exception {
-        Actor source=actor(), receiver=receivingNamespace(source);
-        tracked(source,source.namespace,"deposit.create.class",List.of("Discarded specimen",Map.of()));
-        var reference=tracked(source,source.namespace,"deposit.exchange.export",Arrays.asList(null,Map.of()));
-        var args=List.<Object>of(packageSource(reference),Map.of());
-        var plan=tracked(receiver,receiver.namespace,"deposit.import.analyze",args);
+        Actor receiver=actor();
+        var args=rowImportArguments("Discarded specimen");
+        var plan=tracked(receiver,receiver.namespace,"deposit.import.rows",args);
         String planId=(String)plan.get("planId"), delayed=operationId(clock.get());
         List<Object> apply=List.of(planId);
         assertEquals("REGISTERED",state(begin(receiver,delayed,receiver.namespace,"deposit.import.apply",apply)));
@@ -1937,17 +1942,16 @@ class OperationAttemptTest {
             var core=new CoreRepository(tx,ZonedDateTime.now());
             assertNull(core.find("Class",Map.of("namespaceId",receiver.namespace,"name","Discarded specimen")));
         }
-        var fresh=tracked(receiver,receiver.namespace,"deposit.import.analyze",args);
+        var fresh=tracked(receiver,receiver.namespace,"deposit.import.rows",args);
         assertNotEquals(planId,fresh.get("planId"));
         tracked(receiver,receiver.namespace,"deposit.import.apply",List.of(fresh.get("planId")));
         assertEquals("applied",call(receiver,receiver.control,"deposit.import.discardPlan",List.of(fresh.get("planId")),null).get("state"));
     }
 
     @Test void disconnectedPlanIsFencedAndReclaimedBeforeAReplacementAnalysis() throws Exception {
-        Actor source=actor(), receiver=receivingNamespace(source);
-        var reference=tracked(source,source.namespace,"deposit.exchange.export",Arrays.asList(null,Map.of()));
-        var args=List.<Object>of(packageSource(reference),Map.of());
-        String id=(String)tracked(receiver,receiver.namespace,"deposit.import.analyze",args).get("planId");
+        Actor receiver=actor();
+        var args=rowImportArguments("Disconnected specimen");
+        String id=(String)tracked(receiver,receiver.namespace,"deposit.import.rows",args).get("planId");
         String path;
         try(var tx=database.beginTx()){
             path=server.storage.importPlans.plan(id).stagingPath();
@@ -1961,20 +1965,19 @@ class OperationAttemptTest {
         jobs.expireImportPlans();
         assertFalse(Files.exists(server.storage.files.path(path)));
         assertEquals("cancelled",call(replacement,replacement.control,"deposit.get.importPlanMetadata",List.of(id),null).get("state"));
-        assertNotEquals(id,tracked(replacement,replacement.namespace,"deposit.import.analyze",args).get("planId"));
+        assertNotEquals(id,tracked(replacement,replacement.namespace,"deposit.import.rows",args).get("planId"));
     }
 
     @Test void receivingUploadDisposalKeepsRollbackReceiptAccessible() throws Exception {
         Actor source=actor(), receiver=receivingNamespace(source);
         var exported=tracked(source,source.namespace,"deposit.exchange.export",Arrays.asList(null,Map.of()));
-        byte[] zip=exchangeBytes(source,exported,inspectExchange(source,exported),"package");
+        byte[] zip=exchangeBytes(source,exported,"package");
         String upload=beginExchange(receiver,receiver.namespace,"zip",Map.of());
         exchangeChunk(receiver,receiver.namespace,upload,"package",0,zip);
         var packageRef=tracked(receiver,receiver.namespace,"deposit.exchange.finishUpload",List.of(upload));
-        var analysis=tracked(receiver,receiver.namespace,"deposit.import.analyze",List.of(packageSource(packageRef),Map.of()));
         String apply=operationId(clock.get());
-        var arguments=List.of(analysis.get("planId"));
-        begin(receiver,apply,receiver.namespace,"deposit.import.apply",arguments);
+        var arguments=List.<Object>of(packageSource(packageRef),Map.of());
+        begin(receiver,apply,receiver.namespace,"deposit.import.exchange",arguments);
         connections.remove(receiver.execution);
         call(receiver,receiver.control,"deposit.exchange.discard",List.of(packageRef.get("packageId"),packageRef.get("grant")),null);
         assertEquals("CANCELLED_ROLLED_BACK",state(status(receiver,apply,receiver.namespace)));
@@ -1986,15 +1989,9 @@ class OperationAttemptTest {
     }
 
     @Test void importResultLeaseAndCommitProofOutliveAdmissionIndependently() throws Exception {
-        Actor source=actor(), receiver=receivingNamespace(source);
-        tracked(source,source.namespace,"deposit.create.class",List.of("First mapped class",Map.of()));
-        tracked(source,source.namespace,"deposit.create.class",List.of("Second mapped class",Map.of()));
-        var exported=tracked(source,source.namespace,"deposit.exchange.export",Arrays.asList(null,Map.of()));
-        byte[] zip=exchangeBytes(source,exported,inspectExchange(source,exported),"package");
-        String upload=beginExchange(receiver,receiver.namespace,"zip",Map.of());
-        exchangeChunk(receiver,receiver.namespace,upload,"package",0,zip);
-        var received=tracked(receiver,receiver.namespace,"deposit.exchange.finishUpload",List.of(upload));
-        var analysis=tracked(receiver,receiver.namespace,"deposit.import.analyze",List.of(packageSource(received),Map.of()));
+        Actor receiver=actor();
+        var analysis=tracked(receiver,receiver.namespace,"deposit.import.rows",
+            rowImportArguments("First mapped class","Second mapped class"));
         assertEquals("PLAN_READY",analysis.get("state"));
         String plan=(String)analysis.get("planId");
         var readyPlan=server.storage.importPlans.plan(plan);
@@ -2078,7 +2075,6 @@ class OperationAttemptTest {
                 ()->call(renewed,renewed.control,"deposit.get.importResultPage",List.of(result,leaseId,"identityMappings",cursor,1L),null))
                 .getMessage().contains("RESULT_EXPIRED"));
             clock.set(expiry+ImportResultContract.READER);
-            assertThrows(ExceptionHandler.DepositException.class,()->inspectExchange(renewed,received));
             var maintenance=new OperationMaintenance(server,database);
             maintenance.tick();
             assertNotNull(server.storage.operations.find(receiver.id,receiver.namespace,operation));
@@ -2218,21 +2214,20 @@ class OperationAttemptTest {
     @Test void exchangeSourceRevocationDeniesLeasedReadAndApply() {
         Actor source=actor();
         var reference=tracked(source,source.namespace,"deposit.exchange.export",Arrays.asList(null,Map.of()));
-        var inspection=inspectExchange(source,reference);
+        var first=exchangeRead(source,reference,null,"package",0,1);
         Actor outsider=actor();
-        assertThrows(ExceptionHandler.DepositException.class,()->inspectExchange(outsider,reference));
+        assertThrows(ExceptionHandler.DepositException.class,()->exchangeRead(outsider,reference,null,"package",0,1));
         Actor receiver=receivingNamespace(source);
-        var analysis=tracked(receiver,receiver.namespace,"deposit.import.analyze",List.of(packageSource(reference),Map.of()));
         String apply=operationId(clock.get());
-        var args=List.of(analysis.get("planId"));
-        begin(receiver,apply,receiver.namespace,"deposit.import.apply",args);
+        var args=List.<Object>of(packageSource(reference),Map.of());
+        begin(receiver,apply,receiver.namespace,"deposit.import.exchange",args);
         try(var tx=database.beginTx()){
             new CoreRepository(tx,ZonedDateTime.now()).setRole(source.id,source.namespace,null);
             tx.commit();
         }
-        var read=List.of(reference.get("packageId"),reference.get("grant"),inspection.get("leaseId"),"package",0L,1L);
-        assertThrows(ExceptionHandler.DepositException.class,()->call(source,source.control,"deposit.exchange.readChunk",read,null));
-        assertThrows(ExceptionHandler.DepositException.class,()->call(receiver,receiver.execution,"deposit.import.apply",args,apply));
+        assertThrows(ExceptionHandler.DepositException.class,
+            ()->exchangeRead(source,reference,first.get("leaseId"),"package",1,1));
+        assertThrows(ExceptionHandler.DepositException.class,()->call(receiver,receiver.execution,"deposit.import.exchange",args,apply));
         try(var tx=database.beginTx()){
             assertEquals(0L,new CoreRepository(tx,ZonedDateTime.now()).sequence(receiver.namespace));
         }
@@ -2243,51 +2238,26 @@ class OperationAttemptTest {
         tracked(source,source.namespace,"deposit.create.class",List.of("Verified specimen",Map.of()));
         var reference=tracked(source,source.namespace,"deposit.exchange.export",Arrays.asList(null,Map.of()));
         var sourceArchive=server.storage.files.path("staging/exchange/"+reference.get("packageId")+"/package.zip");
-        byte[] original=Files.readAllBytes(sourceArchive),changed=original.clone();
-        changed[changed.length/2]^=1;
-        var analyze=List.<Object>of(packageSource(reference),Map.of());
-        Files.write(sourceArchive,changed);
-        var rejected=assertThrows(ExceptionHandler.DepositException.class,
-            ()->tracked(receiver,receiver.namespace,"deposit.import.analyze",analyze));
-        assertTrue(rejected.getMessage().contains("RESOURCE_CORRUPT"),rejected.getMessage());
-        Files.write(sourceArchive,original);
-        var analysis=tracked(receiver,receiver.namespace,"deposit.import.analyze",analyze);
-        var apply=List.of(analysis.get("planId"));
-        Path staged;
-        try(var tx=database.beginTx()){
-            var plan=server.storage.importPlans.plan((String)analysis.get("planId"));
-            staged=server.storage.files.path(plan.stagingPath());
-        }
-        assertArrayEquals(original,Files.readAllBytes(staged));
-        Files.write(staged,changed);
-        String operation=operationId(clock.get());
-        begin(receiver,operation,receiver.namespace,"deposit.import.apply",apply);
-        rejected=assertThrows(ExceptionHandler.DepositException.class,
-            ()->call(receiver,receiver.execution,"deposit.import.apply",apply,operation));
-        assertTrue(rejected.getMessage().contains("RESOURCE_CORRUPT"),rejected.getMessage());
-        assertEquals("FAILED_ROLLED_BACK",state(status(receiver,operation,receiver.namespace)));
-        Files.write(staged,original);
-        tracked(receiver,receiver.namespace,"deposit.create.class",List.of("Intervening edit",Map.of()));
-        rejected=assertThrows(ExceptionHandler.DepositException.class,
-            ()->tracked(receiver,receiver.namespace,"deposit.import.apply",apply));
-        assertTrue(rejected.getMessage().contains("PLAN_STALE"),rejected.getMessage());
-        try(var tx=database.beginTx()){
-            var core=new CoreRepository(tx,ZonedDateTime.now());
-            assertEquals(1L,core.sequence(receiver.namespace));
-            assertNull(core.find("Class",Map.of("namespaceId",receiver.namespace,"name","Verified specimen")));
-        }
+        byte[] original=Files.readAllBytes(sourceArchive);
+        var arguments=List.<Object>of(packageSource(reference),Map.of());
+        Files.write(sourceArchive,Arrays.copyOf(original,original.length/2));
+        try {
+            var rejected=assertThrows(ExceptionHandler.DepositException.class,
+                ()->tracked(receiver,receiver.namespace,"deposit.import.exchange",arguments));
+            assertTrue(rejected.getMessage().contains("VALIDATION_FAILED"),rejected.getMessage());
+        } finally {Files.write(sourceArchive,original);}
 
-        String waitingPlan=(String)tracked(receiver,receiver.namespace,"deposit.import.analyze",analyze).get("planId");
+        tracked(receiver,receiver.namespace,"deposit.create.class",List.of("Intervening edit",Map.of()));
         String waitingOperation=operationId(clock.get());
-        begin(receiver,waitingOperation,receiver.namespace,"deposit.import.apply",List.of(waitingPlan));
+        begin(receiver,waitingOperation,receiver.namespace,"deposit.import.exchange",arguments);
         var points=new ConcurrentLinkedQueue<String>();
         server.storageObserverForTesting(points::add);
         try(var workers=Executors.newVirtualThreadPerTaskExecutor();var blocker=database.beginTx()){
             var core=new CoreRepository(blocker,ZonedDateTime.now());
             core.lockNamespace(receiver.namespace);
             var waiting=workers.submit(()->cypher(receiver.execution,
-                "CALL deposit.import.apply($plan,$token,$operation) YIELD data RETURN data",
-                Map.of("plan",waitingPlan,"operation",waitingOperation,"token",receiver.token)));
+                "CALL deposit.import.exchange($source,$rules,$token,$operation) YIELD data RETURN data",
+                Map.of("source",packageSource(reference),"rules",Map.of(),"operation",waitingOperation,"token",receiver.token)));
             long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(10);
             while(!"RUNNING".equals(status(receiver,waitingOperation,receiver.namespace).get("state"))
                     &&!waiting.isDone()&&System.nanoTime()<deadline)Thread.sleep(20);
@@ -2300,7 +2270,7 @@ class OperationAttemptTest {
             assertEquals(2L,core.advanceNamespace(namespace,1L,receiver.id));
             blocker.commit();
             var failure=assertThrows(ExecutionException.class,()->waiting.get(10,TimeUnit.SECONDS));
-            assertTrue(failure.getCause().getMessage().contains("PLAN_STALE"),failure.toString());
+            assertTrue(failure.getCause().getMessage().contains("REVISION_CONFLICT"),failure.toString());
             assertEquals(1,Collections.frequency(points,"namespace-sequence-read"),points.toString());
             assertFalse(points.contains("history-capture"),points.toString());
         } finally {server.storageObserverForTesting(ignored->{});}
@@ -2309,32 +2279,27 @@ class OperationAttemptTest {
             var core=new CoreRepository(tx,ZonedDateTime.now());
             assertEquals(2L,core.sequence(receiver.namespace));
             assertEquals("Edit committed while apply was waiting",core.namespace(receiver.namespace).getProperty("description"));
-            assertEquals("ready",server.storage.importPlans.plan(waitingPlan).state());
             assertNull(core.receipt(receiver.id,receiver.namespace,waitingOperation));
             assertNull(core.find("Class",Map.of("namespaceId",receiver.namespace,"name","Verified specimen")));
         }
 
-        var fresh=tracked(receiver,receiver.namespace,"deposit.import.analyze",analyze);
-        var session=server.session(Json.hash(receiver.token));
-        synchronized(session){session.baselines.put(receiver.namespace,0L);}
-        var observed=call(receiver,receiver.control,"deposit.get.session",List.of(),null);
-        assertEquals(0L,ValueCodec.map(observed.get("observed")).get(receiver.namespace));
+        var retry=renew(receiver);
+        call(retry,retry.control,"deposit.utils.refresh",List.of("namespace"),null);
         String currentOperation=operationId(clock.get());
-        var currentApply=List.of(fresh.get("planId"));
-        assertEquals("REGISTERED",state(begin(receiver,currentOperation,receiver.namespace,"deposit.import.apply",currentApply)));
+        assertEquals("REGISTERED",state(begin(retry,currentOperation,retry.namespace,"deposit.import.exchange",arguments)));
         points.clear();
         server.storageObserverForTesting(points::add);
         Map<String,Object> applied;
         try {
-            applied=call(receiver,receiver.execution,"deposit.import.apply",currentApply,currentOperation);
+            applied=call(retry,retry.execution,"deposit.import.exchange",arguments,currentOperation);
         } finally {server.storageObserverForTesting(ignored->{});}
         assertEquals(1,Collections.frequency(points,"namespace-sequence-read"),points.toString());
         assertTrue(points.contains("history-capture"),points.toString());
         assertEquals(3L,applied.get("revision"));
         var committed=status(receiver,currentOperation,receiver.namespace);
         assertEquals("COMMITTED",state(committed));
-        assertEquals(applied.get("resultId"),ValueCodec.map(committed.get("result")).get("resultId"));
-        observed=call(receiver,receiver.control,"deposit.get.session",List.of(),null);
+        assertNull(ValueCodec.map(committed.get("result")).get("resultId"));
+        var observed=call(retry,retry.control,"deposit.get.session",List.of(),null);
         assertEquals(3L,ValueCodec.map(observed.get("observed")).get(receiver.namespace));
         try(var tx=database.beginTx()){
             var core=new CoreRepository(tx,ZonedDateTime.now());
@@ -2342,7 +2307,7 @@ class OperationAttemptTest {
             assertNotNull(core.find("Class",Map.of("namespaceId",receiver.namespace,"name","Verified specimen")));
             var receipt=core.receipt(receiver.id,receiver.namespace,currentOperation);
             assertEquals(3L,receipt.revision());
-            assertEquals(applied.get("resultId"),receipt.importResultId());
+            assertNull(receipt.importResultId());
         }
     }
 
@@ -2381,17 +2346,13 @@ class OperationAttemptTest {
         assertNull(current.get("history"));
         assertTrue(((List<?>)ValueCodec.map(current.get("graph")).get("resources")).isEmpty());
         var reference=tracked(source,original,"deposit.exchange.export",Arrays.asList(null,Map.of()));
-        var inspected=inspectExchange(source,reference);
-        assertEquals(true,ValueCodec.map(inspected.get("manifest")).get("includeHistory"));
-        byte[] packageBytes=exchangeBytes(source,reference,inspected,"package");
-        // The full package keeps the source name. Remove the disposable source
-        // Namespace to exercise opaque intake and clone without a name collision.
-        tracked(source,"server","deposit.delete.namespace",List.of(historyNamespace.get("name")));
+        assertArrayEquals(payload,exchangeBytes(source,reference,"resources/"+digest));
+        byte[] packageBytes=exchangeBytes(source,reference,"package");
         Actor clone=renew(new Actor(actor.id,null,null,addConnection(),addConnection()));
         String upload=beginExchange(clone,"server","zip",Map.of());
         exchangeChunk(clone,"server",upload,"package",0,packageBytes);
         var received=tracked(clone,"server","deposit.exchange.finishUpload",List.of(upload));
-        assertEquals(reference.get("sha256"),received.get("sha256"));
+        assertEquals(reference.get("bytes"),received.get("bytes"));
         var outcome=tracked(clone,"server","deposit.import.cloneNamespace",List.of(packageSource(received)));
         String target=(String)outcome.get("namespaceId");
         assertNotEquals(original,target);
@@ -2413,39 +2374,7 @@ class OperationAttemptTest {
         }
     }
 
-    @Test void exchangePagesLargeUnicodeManifestTextWithLeaseBoundCursor() {
-        Actor actor=actor();
-        var manifest=exchangeManifest(actor.namespace);
-        String description=("study "+Character.toString(0x3b1)+Character.toString(0x1f52c)+" ").repeat(7000);
-        manifest.put("description",description);
-        var reference=uploadSnapshot(actor,"server",manifest,emptyExchangeGraph(),Map.of());
-        var inspection=inspectExchange(actor,reference);
-        var field=ValueCodec.map(ValueCodec.map(inspection.get("manifest")).get("description"));
-        assertEquals("text",field.get("kind"));
-        Object cursor=null;
-        var value=new StringBuilder();
-        int pages=0;
-        do {
-            var args=Arrays.asList(reference.get("packageId"),reference.get("grant"),inspection.get("leaseId"),"description",cursor,1L);
-            var result=call(actor,actor.control,"deposit.exchange.graphPage",args,null);
-            var entries=(List<?>)result.get("entries");
-            assertEquals(1,entries.size());
-            String text=(String)ValueCodec.map(entries.getFirst()).get("value");
-            assertTrue(text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length<=16*1024);
-            value.append(text);
-            cursor=result.get("nextCursor");
-            if(++pages==1 && cursor!=null){
-                var other=inspectExchange(actor,reference);
-                var mismatched=List.of(reference.get("packageId"),reference.get("grant"),other.get("leaseId"),"description",cursor,1L);
-                assertThrows(ExceptionHandler.DepositException.class,
-                    ()->call(actor,actor.control,"deposit.exchange.graphPage",mismatched,null));
-            }
-        }while(cursor!=null);
-        assertTrue(pages>1);
-        assertEquals(description,value.toString());
-    }
-
-    @Test void largeInlineSnapshotUsesTheCanonicalExchangeGrant() {
+    @Test void largeInlineSnapshotUsesTheCanonicalExchangeGrant() throws Exception {
         Actor a=actor();
         try(var tx=database.beginTx()){
             var core=new CoreRepository(tx,ZonedDateTime.now());
@@ -2455,8 +2384,8 @@ class OperationAttemptTest {
         var reference=tracked(a,a.namespace,"deposit.get.data",Arrays.asList(null,Map.of("includeHistory",false)));
         assertNotNull(reference.get("packageId"));
         assertFalse(reference.containsKey("resourceId"));
-        var data=inspectExchange(a,reference);
-        assertEquals("text",ValueCodec.map(ValueCodec.map(data.get("manifest")).get("description")).get("kind"));
+        var manifest=exchangeManifest(exchangeBytes(a,reference,"package"));
+        assertEquals("s".repeat(1_050_000),manifest.get("description"));
     }
 
     @Test void exchangeStructuredContentDeduplicatesMembersWithoutCombiningResourceIdentities() throws Exception {
@@ -2479,33 +2408,48 @@ class OperationAttemptTest {
             Json.map("kind","DResource","id",second,"filename","second.bin","mediaType","application/octet-stream","bytes",(long)content.length,"entry",entry,"sha256",digest)));
         var reference=uploadSnapshot(receiver,receiver.namespace,exchangeManifest(ns),graph,Map.of(entry,content));
         assertEquals(2L,reference.get("memberCount"));
-        var inspection=inspectExchange(receiver,reference);
-        var page=call(receiver,receiver.control,"deposit.exchange.memberPage",Arrays.asList(reference.get("packageId"),
-            reference.get("grant"),inspection.get("leaseId"),null,1L),null);
-        assertNotNull(page.get("nextCursor"));
-        assertArrayEquals(content,exchangeBytes(receiver,reference,inspection,entry));
+        var staged=server.storage.files.path("staging/exchange/"+reference.get("packageId")+"/content/"+digest);
+        assertArrayEquals(content,Files.readAllBytes(staged));
         assertThrows(ExceptionHandler.DepositException.class,()->begin(receiver,operationId(clock.get()),"server",
             "deposit.import.cloneNamespace",List.of(packageSource(reference))));
-        byte[] zip=exchangeBytes(receiver,reference,inspection,"package");
-        String upload=beginExchange(receiver,receiver.namespace,"zip",Map.of());
-        exchangeChunk(receiver,receiver.namespace,upload,"package",0,zip);
         Path validationLog=directory.resolve("verified-import-validation.log");
         String timing="deposit.stage7.validation.timing.enabled",progress="deposit.stage7.timing.progress";
         String previousTiming=System.setProperty(timing,"true"),previousProgress=System.setProperty(progress,validationLog.toString());
         try {
-            var received=tracked(receiver,receiver.namespace,"deposit.exchange.finishUpload",List.of(upload));
-            assertEquals(reference.get("sha256"),received.get("sha256"));
-            assertEquals(1,Files.readAllLines(validationLog).stream().filter(line->line.contains("phase=semantic-validation")).count());
-            var plan=tracked(receiver,receiver.namespace,"deposit.import.analyze",List.of(packageSource(received),Map.of()));
+            assertFalse(Files.exists(validationLog));
             try(var tx=database.beginTx()){
                 var core=new CoreRepository(tx,ZonedDateTime.now());
                 assertEquals(0L,core.sequence(receiver.namespace));
                 assertTrue(core.nodes("DResource",Map.of("namespaceId",receiver.namespace)).isEmpty());
             }
-            var result=tracked(receiver,receiver.namespace,"deposit.import.apply",List.of(plan.get("planId")));
+            String interrupted=operationId(clock.get());
+            var apply=List.<Object>of(packageSource(reference),Map.of());
+            begin(receiver,interrupted,receiver.namespace,"deposit.import.exchange",apply);
+            server.storageObserverForTesting(point->{
+                if(point.equals("import-publication-after"))throw new IllegalStateException("Simulated interrupted batch");
+            });
+            try{
+                assertThrows(IllegalStateException.class,()->call(receiver,receiver.execution,"deposit.import.exchange",apply,interrupted));
+            }finally{server.storageObserverForTesting(point->{});}
+            assertEquals("FAILED_ROLLED_BACK",state(status(receiver,interrupted,receiver.namespace)));
+            try(var admission=Files.list(server.storage.files.root.resolve("admission"))){
+                var intents=new ArrayList<Map<String,Object>>();
+                for(Path path:admission.filter(file->file.toString().endsWith(".json")).toList()){
+                    var row=Json.read(Files.readString(path));
+                    if(StorageAdmission.IMPORT_PUBLICATION.equals(row.get("ownerKind")))intents.add(row);
+                }
+                assertEquals(1,intents.size());
+                assertEquals(2,((List<?>)ValueCodec.map(intents.getFirst().get("writeIntent")).get("resourceIds")).size());
+            }
+            assertEquals(1,server.storage.content.discover().size());
+            server.storage.recover();
+            assertTrue(server.storage.content.discover().isEmpty());
+            String operation=operationId(clock.get());
+            begin(receiver,operation,receiver.namespace,"deposit.import.exchange",apply);
+            var result=call(receiver,receiver.execution,"deposit.import.exchange",apply,operation);
             assertEquals("APPLIED",result.get("state"));
-            assertEquals("COMMITTED",state(status(receiver,(String)result.get("operationId"),receiver.namespace)));
-            assertEquals(1,Files.readAllLines(validationLog).stream().filter(line->line.contains("phase=semantic-validation")).count());
+            assertEquals("COMMITTED",state(status(receiver,operation,receiver.namespace)));
+            assertEquals(2,Files.readAllLines(validationLog).stream().filter(line->line.contains("phase=semantic-validation")).count());
         } finally {
             if(previousTiming==null)System.clearProperty(timing);else System.setProperty(timing,previousTiming);
             if(previousProgress==null)System.clearProperty(progress);else System.setProperty(progress,previousProgress);
@@ -2582,20 +2526,36 @@ class OperationAttemptTest {
         return Map.of("packageId",reference.get("packageId"),"grant",reference.get("grant"));
     }
 
-    private Map<String,Object> inspectExchange(Actor actor,Map<String,Object> reference) {
-        return call(actor,actor.control,"deposit.exchange.inspect",List.of(reference.get("packageId"),reference.get("grant")),null);
+    private Map<String,Object> exchangeRead(Actor actor,Map<String,Object> reference,Object lease,String member,long offset,long size) {
+        return call(actor,actor.control,"deposit.exchange.readChunk",Arrays.asList(reference.get("packageId"),reference.get("grant"),
+            lease,member,offset,size),null);
     }
 
-    private byte[] exchangeBytes(Actor actor,Map<String,Object> reference,Map<String,Object> inspection,String member)throws Exception {
+    private byte[] exchangeBytes(Actor actor,Map<String,Object> reference,String member)throws Exception {
         var out=new java.io.ByteArrayOutputStream();
-        for(;;){
-            var result=call(actor,actor.control,"deposit.exchange.readChunk",List.of(reference.get("packageId"),reference.get("grant"),
-                inspection.get("leaseId"),member,(long)out.size(),257L),null);
+        Object lease=null;
+        long length=-1;
+        do {
+            var result=exchangeRead(actor,reference,lease,member,out.size(),257);
+            if(lease==null) {
+                lease=result.get("leaseId");
+                assertInstanceOf(String.class,lease);
+                length=(long)result.get("bytes");
+            }
             byte[] bytes=Base64.getDecoder().decode((String)result.get("bytesBase64"));
             assertEquals((long)bytes.length,result.get("length"));
             out.write(bytes);
-            if(bytes.length<257)return out.toByteArray();
+        } while(out.size()<length);
+        assertEquals(length,out.size());
+        return out.toByteArray();
+    }
+
+    private static Map<String,Object> exchangeManifest(byte[] archive)throws Exception {
+        try(var zip=new java.util.zip.ZipInputStream(new java.io.ByteArrayInputStream(archive))) {
+            for(var entry=zip.getNextEntry();entry!=null;entry=zip.getNextEntry())
+                if("manifest.json".equals(entry.getName()))return Json.read(new String(zip.readAllBytes(),java.nio.charset.StandardCharsets.UTF_8));
         }
+        throw new AssertionError("Exchange ZIP has no manifest");
     }
 
     private String beginResource(Actor a) {

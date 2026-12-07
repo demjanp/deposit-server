@@ -24,13 +24,22 @@ final class ImportSnapshotAnalysis {
     var writeBudget=ImportWriteBudget.forRequest(c);var scratchBudget=writeBudget.scratchLease();
     try(var indexes=new ImportScratch(scratchRoot,()->c.state.kernel.assertOpen(),scratchBudget::reserve,scratchBudget::close);var solutions=new DiskJsonList(indexes.directory,"optimal-",writeBudget);var conflicts=new DiskJsonList(indexes.directory,"conflicts-",writeBudget);var patternDetails=new DiskJsonList(indexes.directory,"pattern-details-",writeBudget)){
     Map<String,Object> graph=pkg.graph();
-    var groups=new ArrayList<Map<String,Object>>();var schema=repo.namespaceSchema(c.namespaceId);
+    var schema=repo.namespaceSchema(c.namespaceId);
+    boolean noReceivingClasses=schema.isEmpty();
     Map<String,String> mapped=indexes.map();for(Object raw:(List<?>)graph.get("classes")){var clazz=ValueCodec.map(raw);String source=(String)clazz.get("name"),target=source;mapped.put(source,target);Map<String,String> declarations=schema.computeIfAbsent(target,k->new TreeMap<>());for(Object rd:(List<?>)clazz.get("descriptors")){var d=ValueCodec.map(rd);String old=declarations.putIfAbsent((String)d.get("name"),(String)d.get("type"));if(old!=null&&!old.equals(d.get("type")))conflicts.add(Json.map("kind","schema","className",target,"descriptor",d.get("name"),"sourceType",d.get("type"),"targetType",old));}}
     var patterns=new ArrayList<Map<String,Object>>();
     for(Object raw:(List<?>)graph.get("patterns")){var p=ValueCodec.map(raw);Map<String,Object> def=PatternCodec.normalize(ValueCodec.map(p.get("definition")));patterns.add(def);patternDetails.add(Json.map("name",p.get("name"),"objects",def.get("objects")));Node existing=repo.find("Pattern",Map.of("namespaceId",c.namespaceId,"name",p.get("name")));if(existing!=null&&(!ImportSemantics.samePatternDefinition((String)existing.getProperty("definition"),def,schema)||!Objects.equals(existing.getProperty("comment",""),p.getOrDefault("comment",""))))conflicts.add(Json.map("kind","patternName","name",p.get("name")));}
     for(Node stored:repo.nodes("Pattern",Map.of("namespaceId",c.namespaceId))){var definition=Json.read((String)stored.getProperty("definition"));patterns.add(definition);patternDetails.add(Json.map("name",stored.getProperty("name"),"objects",definition.get("objects")));}
     try{PatternCodec.validate(patterns,schema);}catch(RuntimeException invalid){conflicts.add(Json.map("kind","patternCompatibility","message","Incoming and receiving Patterns or schema are incompatible","_conflictRef","patterns"));}
     for(Object raw:(List<?>)graph.get("userTools")){var tool=ValueCodec.map(raw);Node existing=repo.find("UserTool",Map.of("namespaceId",c.namespaceId,"name",tool.get("name")));if(existing!=null&&!Objects.equals(existing.getProperty("data"),tool.get("data")))conflicts.add(Json.map("kind","userToolName","name",tool.get("name"),"incomingId",tool.get("id"),"receivingId",CoreRepository.id(existing)));}
+    if(noReceivingClasses&&!rules.containsKey("_formRootSource")&&conflicts.isEmpty()){
+        var allNew=new TreeMap<String,Object>();
+        for(Object raw:(List<?>)graph.get("objects")){
+            indexes.check();
+            allNew.put((String)ValueCodec.map(raw).get("id"),null);
+        }
+        return persist.apply(summary(graph,mapped,allNew,List.of(allNew),List.of(),allNew.size(),0));
+    }
     for(Object raw:(List<?>)graph.get("descriptors")){var descriptor=ValueCodec.map(raw);indexes.update("INSERT INTO descriptors(owner,name,body) VALUES(?,?,?)",descriptor.get("objectId"),descriptor.get("name"),ImportSemantics.encode(Json.map("value",descriptor.get("value"))));}
     for(Object raw:(List<?>)graph.get("relationships")){var edge=ValueCodec.map(raw);indexes.update("INSERT INTO edges(source,target,label) VALUES(?,?,?)",edge.get("sourceId"),edge.get("targetId"),edge.get("label"));}
     for(Object raw:(List<?>)graph.get("objects")){var object=ValueCodec.map(raw);indexes.update("INSERT INTO sources(id,className) VALUES(?,?)",object.get("id"),sourceClassName(graph,(String)object.get("classId")));}
@@ -55,14 +64,22 @@ final class ImportSnapshotAnalysis {
     if(!rules.containsKey("_formRootSource")&&advertised.size()==1)for(Object raw:(List<?>)graph.get("relationships")){indexes.check();var edge=ValueCodec.map(raw);String s=(String)objectMappings.get(edge.get("sourceId")),t=(String)objectMappings.get(edge.get("targetId"));if(s!=null&&t!=null&&repo.relationship(repo.entity("Object",c.namespaceId,s),repo.entity("Object",c.namespaceId,t),(String)edge.get("label"))==null)conflicts.add(Json.map("kind","relationship","sourceId",edge.get("sourceId"),"targetId",edge.get("targetId"),"label",edge.get("label")));}
     if(advertised.size()==1)for(Object raw:(List<?>)graph.get("descriptors")){indexes.check();var descriptor=ValueCodec.map(raw);String sourceId=(String)descriptor.get("objectId"),targetId=(String)objectMappings.get(sourceId);if(targetId==null||sourceId.equals(rules.get("_formRootSource")))continue;Node target=repo.entity("Object",c.namespaceId,targetId),existing=repo.descriptor(target,(String)descriptor.get("name"));if(existing==null)continue;Node declaration=repo.declaration(repo.objectClass(target),(String)descriptor.get("name"));if(declaration==null)continue;String type=(String)declaration.getProperty("type");Object incoming=ExchangePackageCodec.decodeValue(type,descriptor.get("value")),current=repo.descriptorValue(existing);boolean equal="DResource".equals(type)?ImportSemantics.resourceEquivalent(resources,incoming,current,graph,c.namespaceId):Objects.equals(incoming,current);if(!equal)conflicts.add(Json.sourceRecord(ImportSemantics.encode(Json.map("kind","value","conflictId","field:"+sourceId+":"+descriptor.get("name"),"sourceId",ValueCodec.map(rules.getOrDefault("_tabularIds",Map.of())).getOrDefault(sourceId,sourceId),"descriptor",descriptor.get("name"),"incoming",descriptor.get("value"),"receiving",current))));}
     if(advertised.size()==1)ImportCoalescedConflicts.appendCoalescedDescriptorConflicts(graph,objectMappings,rules,indexes,conflicts);
-    long objectCount=longSize((Collection<?>)graph.get("objects")),classCount=longSize((Collection<?>)graph.get("classes")),relationshipCount=longSize((Collection<?>)graph.get("relationships"));
-    groups.add(Json.map("groupId","all","objects",objectCount,"dependencies",List.of()));
-    Map<String,Object> summary=Json.map("classMap",mapped,"objectMappings",objectMappings,"candidateMappings",advertised,"groups",groups,"conflicts",conflictView(conflicts,advertised,patternDetails,schema.keySet()),"summary",Json.map("classes",classCount,"objects",objectCount,"relationships",relationshipCount,"createObjects",solver.best,"reuseObjects",solver.count-solver.best));
-    return persist.apply(summary);
+    return persist.apply(summary(graph,mapped,objectMappings,advertised,
+        conflictView(conflicts,advertised,patternDetails,schema.keySet()),solver.best,solver.count-solver.best));
     }catch(IOException failure){throw new UncheckedIOException(failure);}
 }
 
 private static long longSize(Collection<?> values){if(values instanceof LongSized sized)return sized.longSize();return values.size();}
+
+private static Map<String,Object> summary(Map<String,Object> graph,Map<String,String> classMap,
+        Map<String,Object> objectMappings,List<Map<String,Object>> candidates,Collection<?> conflicts,long creates,long reuses) {
+    long objects=longSize((Collection<?>)graph.get("objects"));
+    var groups=List.of(Json.map("groupId","all","objects",objects,"dependencies",List.of()));
+    return Json.map("classMap",classMap,"objectMappings",objectMappings,"candidateMappings",candidates,
+        "groups",groups,"conflicts",conflicts,"summary",Json.map("classes",longSize((Collection<?>)graph.get("classes")),
+            "objects",objects,"relationships",longSize((Collection<?>)graph.get("relationships")),
+            "createObjects",creates,"reuseObjects",reuses));
+}
 
 static Collection<Object> conflictView(DiskJsonList rows,List<Map<String,Object>> mappings,DiskJsonList patternDetails,Set<String> classes){
     return new AbstractCollection<>(){
