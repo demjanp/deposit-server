@@ -2,9 +2,13 @@ package deposit.common;
 
 import deposit.repository.OperationRepository.Attempt;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.RejectedExecutionException;
 import org.neo4j.kernel.impl.coreapi.InternalTransaction;
 
 /** Incomplete staging belongs to its original Bolt connection and session. */
@@ -13,22 +17,88 @@ public final class UploadBinding {
 
     record Writer(String actor, String session, String connection, Archive archive) {}
 
-    /** Accessed under the Exchange stage lock. */
+    /** The caller holds the stage lock. A pending writer owns the channel and buffer until it completes. */
     public static final class Archive {
         public final Long length;
         public FileChannel channel;
         private ByteBuffer buffer;
+        private CompletableFuture<Void> pending;
+        private long accepted;
+        private long batches;
+        private long waitNanos;
+        private long writeNanos;
+        private long accountingNanos;
+        private static final boolean TIMING = Boolean.getBoolean("deposit.exchange.upload.timing");
 
         public Archive(Long length) {
             this.length = length;
         }
 
         public void close() throws IOException {
+            // Cleanup can discard provisional bytes, but must wait before closing or deleting the file.
+            if (pending != null) {
+                pending.handle((result, failure) -> null).join();
+                pending = null;
+            }
             buffer = null;
             if (channel != null) {
                 try { channel.close(); }
                 finally { channel = null; }
             }
+        }
+
+        public long accepted() { return accepted; }
+
+        public void awaitWrite() throws IOException {
+            if (pending == null) return;
+            try {
+                pending.join();
+                pending = null;
+            } catch (CompletionException failure) {
+                if (failure.getCause() instanceof UncheckedIOException io) throw io.getCause();
+                throw failure;
+            }
+        }
+
+        public void queue(StorageManager storage, StorageAdmission.Reservation owner, byte[] bytes) throws IOException {
+            // The procedure receives a Java byte array. Its ownership passes to this task.
+            long started = TIMING ? System.nanoTime() : 0;
+            try {
+                pending = CompletableFuture.runAsync(() -> {
+                    try {
+                        long writing = TIMING ? System.nanoTime() : 0;
+                        append(bytes);
+                        long written = TIMING ? System.nanoTime() : 0;
+                        storage.admission.materialized(owner, storage.files.root, bytes.length);
+                        if (TIMING) {
+                            writeNanos += written - writing;
+                            accountingNanos += System.nanoTime() - written;
+                        }
+                    } catch (IOException failure) {
+                        throw new UncheckedIOException(failure);
+                    }
+                }, storage.exchangeWrites());
+            } catch (RejectedExecutionException failure) {
+                throw new IOException("Exchange staging writer stopped", failure);
+            }
+            accepted += bytes.length;
+            if (TIMING) {
+                batches++;
+                waitNanos += System.nanoTime() - started;
+            }
+        }
+
+        public void awaitBatchSlot() throws IOException {
+            long started = TIMING ? System.nanoTime() : 0;
+            awaitWrite();
+            if (TIMING) waitNanos += System.nanoTime() - started;
+        }
+
+        public void reportTiming(String stage, long drainNanos, long validationNanos, long flushNanos) {
+            if (TIMING) System.out.printf(java.util.Locale.ROOT,
+                "Deposit ZIP upload stage=%s bytes=%d batches=%d waitMs=%.3f writeMs=%.3f accountingMs=%.3f drainMs=%.3f validationMs=%.3f flushMs=%.3f%n",
+                stage, accepted, batches, waitNanos / 1e6, writeNanos / 1e6, accountingNanos / 1e6,
+                drainNanos / 1e6, validationNanos / 1e6, flushNanos / 1e6);
         }
 
         public void append(byte[] bytes) throws IOException {

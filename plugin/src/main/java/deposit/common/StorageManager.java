@@ -21,8 +21,12 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import org.neo4j.kernel.internal.GraphDatabaseAPI;
 import org.neo4j.graphdb.Node;
@@ -50,6 +54,12 @@ public final class StorageManager implements AutoCloseable {
     private final ScheduledExecutorService worker = Executors.newScheduledThreadPool(2, r -> {
         Thread t = new Thread(r, "deposit-resource-maintenance"); t.setDaemon(true); return t;
     });
+    private final ThreadPoolExecutor exchangeWrites = new ThreadPoolExecutor(4, 4, 0, TimeUnit.SECONDS,
+        new SynchronousQueue<>(), Thread.ofPlatform().daemon().name("deposit-exchange-writer-", 0).factory(),
+        (task, executor) -> {
+            if (executor.isShutdown()) throw new RejectedExecutionException();
+            task.run(); // Apply backpressure on the procedure thread when all writers are busy.
+        });
     public volatile String diagnostic;
 
     public StorageManager(ServerContext server, GraphDatabaseAPI db) {
@@ -88,6 +98,8 @@ public final class StorageManager implements AutoCloseable {
         worker.scheduleWithFixedDelay(server::checkRequestLiveness, 1, 1, TimeUnit.SECONDS);
     }
 
+    Executor exchangeWrites() { return exchangeWrites; }
+
     @Override public void close() {
         worker.shutdownNow();
         try {
@@ -95,6 +107,7 @@ public final class StorageManager implements AutoCloseable {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt(); throw new IllegalStateException("Resource shutdown interrupted", e);
         }
+        exchangeWrites.shutdown();
         server.stagingWriters.keySet().forEach(id -> UploadBinding.forgetStaging(server,id));
         try { operational.close(); }
         finally { admission.close();content.close(); }

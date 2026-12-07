@@ -213,6 +213,8 @@ final class ExchangePackages extends BaseService {
         long offset=integer(request.get("offset"));
         var writer=UploadBinding.archive(c.server,id);
         byte[] bytes=batchBytes(request.get("bytes"));
+        if (writer!=null && writer.length!=null)
+            return queueZipBatch(stage,name,offset,bytes,writer);
         if (writer!=null && writer.channel!=null)
             return appendBatch(stage,name,offset,bytes,writer.channel.position(),true,null,writer);
         Path buffered=bufferedDirectory(stage);
@@ -225,19 +227,37 @@ final class ExchangePackages extends BaseService {
         return appendBatch(stage,name,offset,bytes,previous,exists,target,writer);
     }
 
+    private Map<String,Object> queueZipBatch(Stage stage,String name,long offset,byte[] bytes,
+            UploadBinding.Archive writer)throws IOException {
+        if(offset!=writer.accepted() || bytes.length==0)
+            c.fail("VALIDATION_FAILED","Exchange member offset or batch length is invalid");
+        long next=Math.addExact(offset,bytes.length);
+        if(next>writer.length)c.fail("VALIDATION_FAILED","Exchange batch exceeds declared ZIP length");
+        try {
+            writer.awaitBatchSlot();
+            checkpoint();
+            if(writer.channel==null) {
+                Files.createDirectories(bufferedDirectory(stage));
+                writer.channel=FileChannel.open(archive(stage),StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE);
+            }
+            var storage=c.server.storage;
+            writer.queue(storage,storage.admission.existing(stage.admissionId()),bytes);
+        } catch(IOException failure) {
+            UploadBinding.forgetStaging(c.server,stage.id());
+            throw failure;
+        }
+        return Json.map("uploadId",stage.id(),"member",name,"nextOffset",next);
+    }
+
     private Map<String,Object> appendBatch(Stage stage,String name,long offset,byte[] bytes,long previous,
             boolean exists,Path target,UploadBinding.Archive writer)throws IOException {
         if (offset!=previous || bytes.length==0 && (exists || !resource(name)))
             c.fail("VALIDATION_FAILED","Exchange member offset or batch length is invalid");
         long next=Math.addExact(offset,bytes.length);
-        Long length=writer==null ? null : writer.length;
-        if (length!=null && next>length)
-            c.fail("VALIDATION_FAILED","Exchange batch exceeds declared ZIP length");
-
         var admission=c.server.storage.admission;
         var owner=admission.existing(stage.admissionId());
         var growth=Map.of(files.root,(long)bytes.length);
-        if (length==null)admission.grow(owner,growth);
+        admission.grow(owner,growth);
         try {
             if (writer!=null && writer.channel!=null) {
                 writer.append(bytes);
@@ -255,11 +275,10 @@ final class ExchangePackages extends BaseService {
                     writer.append(bytes);
                 }
             }
-            if (length!=null)admission.materialized(owner,files.root,bytes.length);
         } catch(IOException failure) {
             UploadBinding.forgetStaging(c.server,stage.id());
             throw failure;
-        } finally {if (length==null)admission.release(owner,growth);}
+        } finally {admission.release(owner,growth);}
         return Json.map("uploadId",stage.id(),"member",name,"nextOffset",next);
     }
 
@@ -352,9 +371,24 @@ final class ExchangePackages extends BaseService {
         var finished=new ExchangeBudget(c,"exchange-finish");
         try {
             ExchangePackageCodec.ArchiveIdentity identity;
+            UploadBinding.Archive sized=null;
+            long drainNanos=0;
             if("zip".equals(stage.inputKind())) {
                 var writer=UploadBinding.archive(c.server,id);
-                if (writer!=null)writer.close();
+                if (writer!=null) {
+                    if (writer.length!=null) {
+                        long draining=System.nanoTime();
+                        try {writer.awaitWrite();}
+                        catch(IOException failure) {
+                            UploadBinding.forgetStaging(c.server,id);
+                            throw failure;
+                        }
+                        drainNanos=System.nanoTime()-draining;
+                        checkpoint();
+                        sized=writer;
+                    }
+                    writer.close();
+                }
                 var uploaded=member(stage,"package",true);
                 if (writer!=null && writer.length!=null && uploaded.bytes()!=writer.length)
                     c.fail("VALIDATION_FAILED","Staged ZIP length differs from the declared length");
@@ -370,7 +404,7 @@ final class ExchangePackages extends BaseService {
                 }
                 identity=new ExchangePackageCodec.ArchiveIdentity(Files.size(archive),null);
             }
-            return publish(stage,RECEIVING,false,finished,identity);
+            return publish(stage,RECEIVING,false,finished,identity,sized,drainNanos);
         } catch(IOException|UncheckedIOException failure) {
             throw malformed();
         } finally {finished.close();}
@@ -395,16 +429,19 @@ final class ExchangePackages extends BaseService {
     Path archive(Stage stage)throws IOException {return path(stage,"package.zip");}
     Path content(Stage stage)throws IOException {return path(stage,"content");}
     Map<String,Object> publish(Stage stage,String kind,boolean history,ExportRecords.StorageBudget budget)throws IOException {
-        return publish(stage,kind,history,budget,new ExchangePackageCodec.ArchiveIdentity(Files.size(archive(stage)),null));
+        return publish(stage,kind,history,budget,new ExchangePackageCodec.ArchiveIdentity(Files.size(archive(stage)),null),null,0);
     }
     private Map<String,Object> publish(Stage stage,String kind,boolean history,ExportRecords.StorageBudget budget,
-            ExchangePackageCodec.ArchiveIdentity identity)throws IOException {
+            ExchangePackageCodec.ArchiveIdentity identity,UploadBinding.Archive sized,long drainNanos)throws IOException {
         Path archive=archive(stage);
         var resources=content(stage);
+        long validating=System.nanoTime();
         long count=RECEIVING.equals(kind)
             ? ExchangePackageCodec.receive(archive,resources,budget,this::checkpoint)
             : ExchangePackageCodec.prepareExport(archive,resources,budget,this::checkpoint);
+        long flushing=System.nanoTime();
         try(var channel=FileChannel.open(archive,StandardOpenOption.WRITE)){channel.force(true);}
+        if(sized!=null)sized.reportTiming(stage.id(),drainNanos,flushing-validating,System.nanoTime()-flushing);
         long expires=now()+RETENTION;
         String grant=UUID.randomUUID().toString();
         stages.save(stage.ready(grant,kind,history,identity.bytes(),identity.sha256(),expires,
