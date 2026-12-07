@@ -62,6 +62,37 @@ class ExchangePackageCodecTest {
         assertEquals("namespace",ExchangePackageCodec.validateSummary(archive).scope());
     }
 
+    @Test void inspectionIndexMaintainsWriteHeadroomAcrossUnevenPageGrowth() throws Exception {
+        var manifest = manifest();
+        var graph = graph();
+        var tools = new ArrayList<Map<String, Object>>();
+        for (int i = 0; i < 80; i++) {
+            tools.add(Json.map("kind", "UserTool", "id", UUID.randomUUID().toString(),
+                    "namespaceId", manifest.get("sourceNamespaceId"), "name", "Tool " + i,
+                    "data", "x".repeat(i % 5 == 0 ? 240_001 : 1_003)));
+        }
+        graph.put("userTools", tools);
+        Path archive = temp.resolve("package.zip");
+        ExchangePackageCodec.write(archive, manifest, graph, null, Map.of());
+
+        var budget = new ExportRecords.StorageBudget() {
+            private long available;
+
+            @Override public void reserve(long bytes) {
+                if (available < bytes) available += Math.max(64 * 1024L, bytes - available);
+            }
+
+            @Override public void materialized(long bytes) throws java.io.IOException {
+                if (bytes > available) throw new java.io.IOException("Write exceeded the reservation");
+                available -= bytes;
+            }
+        };
+        ExchangePackageIndex.build(archive, temp.resolve("content"), budget, () -> {});
+        Path index = temp.resolve(ExchangePackageIndex.FILE);
+        var collections = ValueCodec.map(ExchangePackageIndex.inspect(index).get("collections"));
+        assertEquals((long) tools.size(), ValueCodec.map(collections.get("userTools")).get("count"));
+    }
+
     @Test void namespaceUserToolSurvivesStreamingValidationAndStrictlyBindsToSource() throws Exception {
         var manifest=manifest();String namespace=(String)manifest.get("sourceNamespaceId"),object=UUID.randomUUID().toString(),clazz=UUID.randomUUID().toString(),membership=UUID.randomUUID().toString();
         var graph=graph();graph.put("classes",List.of(Json.map("kind","Class","id",clazz,"namespaceId",namespace,"name","Specimen","descriptors",List.of())));graph.put("objects",List.of(Json.map("kind","Object","id",object,"namespaceId",namespace,"classId",clazz)));graph.put("memberships",List.of(Json.map("kind","Membership","id",membership,"namespaceId",namespace,"objectId",object,"classId",clazz)));graph.put("userTools",List.of(Json.map("kind","UserTool","id",UUID.randomUUID().toString(),"namespaceId",namespace,"name","NetworkX tool","data","retain opaque data")));

@@ -263,7 +263,8 @@ public final class ExchangePackageIndex {
             long growth=length-bytes;
             if(growth>0) {
                 budget.materialized(growth);
-                if(replenish)budget.reserve(growth);
+                // Reserve ensures availability. Restore the headroom for the next batch.
+                if(replenish)budget.reserve(SLACK);
             }
             bytes=length;
         }
