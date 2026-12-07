@@ -26,7 +26,7 @@ public class Discovery {
             this(version,null);
         }
         Info(String version,String incarnation) {
-            var capabilities=List.of("fullNamespaceClone","pagedImportResults","operationControl","exchangeIntake");
+            var capabilities=List.of("fullNamespaceClone","pagedImportResults","operationControl","exchangeIntake","sizedExchangeZip");
             data=incarnation==null?Map.of("version",version,"capabilities",capabilities)
                 :Map.of("version",version,"capabilities",capabilities,"incarnation",incarnation);
         }

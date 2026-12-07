@@ -49,7 +49,7 @@ final class PackageArchiveIO {
         if(!resource&&!Set.of("graph.json","history.json").contains(name))throw new IOException("Unsupported package member");
         checkpoint.run();
         if(entries.containsKey(name))throw new IOException("Duplicate package member");
-        long length=zip.add(name,member.path());
+        long length=name.equals("graph.json")?zip.addDeflated(name,member.path()):zip.add(name,member.path());
         if(member.bytes()!=-1 && member.bytes()!=length)throw new IOException("Staged member length differs");
         entries.put(name,Boolean.TRUE);
     }

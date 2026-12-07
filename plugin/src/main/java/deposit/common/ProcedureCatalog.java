@@ -9,6 +9,7 @@ public final class ProcedureCatalog {
   SPECS.put("deposit.exchange.export",new Spec("operational",true,List.of("rootIds","options")));
   SPECS.put("deposit.exchange.beginUpload",new Spec("exchangeUpload",true,List.of("scope","inputKind","metadata")));
   SPECS.put("deposit.exchange.uploadChunk",new Spec("exchangeUpload",true,List.of("uploadId","member","offset","bytesBase64")));
+  SPECS.put("deposit.exchange.uploadBatch",new Spec("exchangeUpload",false,List.of("uploadId","member","offset","bytes")));
   SPECS.put("deposit.exchange.finishUpload",new Spec("exchangeUpload",true,List.of("uploadId")));
   SPECS.put("deposit.exchange.abortUpload",new Spec("exchangeUpload",true,List.of("uploadId")));
   SPECS.put("deposit.exchange.readChunk",new Spec("server",false,List.of("packageId","grant","leaseId","member","offset","length")));

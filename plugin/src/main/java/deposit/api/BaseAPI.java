@@ -51,7 +51,19 @@ public abstract class BaseAPI {
         if(failure instanceof StorageAdmission.StoragePressureException)
             return ExceptionHandler.error("LIMIT_EXCEEDED",failure.getMessage(),c,false,Map.of());
         if(failure instanceof org.neo4j.graphdb.TransactionTerminatedException) return ExceptionHandler.error("CANCELLED","Transaction terminated",c,false,Map.of());
-        String reference=UUID.randomUUID().toString();log.error("Deposit internal failure reference="+reference+" requestId="+(c==null?"unknown":c.requestId)+" exception="+failure.getClass().getName());
+        String reference=UUID.randomUUID().toString();
+        var diagnostic=new StringBuilder("Deposit internal failure reference=").append(reference)
+            .append(" requestId=").append(c==null?"unknown":c.requestId);
+        // Exception messages can contain submitted values. Log only the types and call sites.
+        Throwable cause=failure;
+        for(int depth=0;cause!=null && depth<8;depth++,cause=cause.getCause()) {
+            diagnostic.append(depth==0?" exception=":"\nCaused by: ").append(cause.getClass().getName());
+            if(cause instanceof java.sql.SQLException sql)
+                diagnostic.append(" vendorCode=").append(sql.getErrorCode());
+            Arrays.stream(cause.getStackTrace()).limit(64)
+                .forEach(frame->diagnostic.append("\n\tat ").append(frame));
+        }
+        log.error(diagnostic.toString());
         return ExceptionHandler.error("INTERNAL_ERROR","Internal error; consult restricted diagnostics",c,false,Map.of("diagnosticReference",reference));
     }
 }

@@ -42,38 +42,77 @@ final class PackageZip {
 
         long add(String name, Path file) throws IOException {
             var nameBytes = name.getBytes(StandardCharsets.US_ASCII);
-            long size = Files.size(file), offset = position;
+            long size = Files.size(file);
             var crc = new CRC32();
             read(file,(bytes,count)->crc.update(bytes,0,count));
-            boolean large = size >= LIMIT;
-            int version = large || offset >= LIMIT ? 45 : 20;
-            var local = new ByteArrayOutputStream();
-            put(local,LOCAL,4); put(local,version,2); put(local,UTF8,2);
-            put(local,0,2); put(local,0,2); put(local,33,2); put(local,crc.getValue(),4);
-            put(local,Math.min(size,LIMIT),4); put(local,Math.min(size,LIMIT),4);
-            put(local,nameBytes.length,2); put(local,large?20:0,2); local.write(nameBytes);
-            if (large) extra(local,size,size);
-            local.writeTo(archive);
+            int version = size >= LIMIT || position >= LIMIT ? 45 : 20;
+            long offset = position;
+            writeLocal(nameBytes,version,UTF8,ZipEntry.STORED,crc.getValue(),size,size,size>=LIMIT);
             var writtenCrc=new CRC32();
             long written = read(file,(bytes,count)->{
                 archive.write(bytes,0,count);
                 writtenCrc.update(bytes,0,count);
             });
             if (written != size || writtenCrc.getValue()!=crc.getValue()) throw invalid("Package member changed while writing");
-            position = Math.addExact(position, Math.addExact(local.size(),size));
-
-            var extra = new ByteArrayOutputStream();
-            if (large && offset >= LIMIT) extra(extra,size,size,offset);
-            else if (large) extra(extra,size,size);
-            else if (offset >= LIMIT) extra(extra,offset);
-            put(directory,CENTRAL,4); put(directory,version,2); put(directory,version,2); put(directory,UTF8,2);
-            put(directory,0,2); put(directory,0,2); put(directory,33,2); put(directory,crc.getValue(),4);
-            put(directory,Math.min(size,LIMIT),4); put(directory,Math.min(size,LIMIT),4);
-            put(directory,nameBytes.length,2); put(directory,extra.size(),2);
-            put(directory,0,2); put(directory,0,2); put(directory,0,2); put(directory,0,4);
-            put(directory,Math.min(offset,LIMIT),4); directory.write(nameBytes); extra.writeTo(directory);
-            entries = Math.addExact(entries,1);
+            position = Math.addExact(position,size);
+            writeCentral(nameBytes,version,UTF8,ZipEntry.STORED,crc.getValue(),size,size,offset);
             return written;
+        }
+
+        long addDeflated(String name, Path file) throws IOException {
+            var nameBytes = name.getBytes(StandardCharsets.US_ASCII);
+            long offset = position, size = Files.size(file);
+            int flags = UTF8 | HAS_DESCRIPTOR;
+            // Compressed length is unknown until finish and can require ZIP64.
+            int version = 45;
+            writeLocal(nameBytes,version,flags,ZipEntry.DEFLATED,0,0,0,size>=LIMIT);
+
+            var crc = new CRC32();
+            var deflater = new Deflater(Deflater.BEST_SPEED,true);
+            long compressed;
+            try {
+                var output = new DeflaterOutputStream(archive,deflater,buffer.length);
+                long written = read(file,(bytes,count)->{
+                    output.write(bytes,0,count);
+                    crc.update(bytes,0,count);
+                });
+                if (written != size) throw invalid("Package member changed while writing");
+                output.finish();
+                compressed = deflater.getBytesWritten();
+            } finally { deflater.end(); }
+
+            int width = size >= LIMIT || compressed >= LIMIT ? 8 : 4;
+            put(archive,DESCRIPTOR,4); put(archive,crc.getValue(),4);
+            put(archive,compressed,width); put(archive,size,width);
+            position = Math.addExact(position,Math.addExact(compressed,8L+2L*width));
+            writeCentral(nameBytes,version,flags,ZipEntry.DEFLATED,crc.getValue(),size,compressed,offset);
+            return size;
+        }
+
+        private void writeLocal(byte[] name, int version, int flags, int method, long crc,
+                long size, long compressed, boolean wide) throws IOException {
+            put(archive,LOCAL,4); put(archive,version,2); put(archive,flags,2);
+            put(archive,method,2); put(archive,0,2); put(archive,33,2); put(archive,crc,4);
+            put(archive,wide?LIMIT:compressed,4); put(archive,wide?LIMIT:size,4);
+            put(archive,name.length,2); put(archive,wide?20:0,2); archive.write(name);
+            if (wide) extra(archive,size,compressed);
+            position = Math.addExact(position,30L+name.length+(wide?20:0));
+        }
+
+        private void writeCentral(byte[] name, int version, int flags, int method, long crc,
+                long size, long compressed, long offset) throws IOException {
+            boolean wide = size >= LIMIT || compressed >= LIMIT;
+            var extra = new ByteArrayOutputStream();
+            if (wide && offset >= LIMIT) extra(extra,size,compressed,offset);
+            else if (wide) extra(extra,size,compressed);
+            else if (offset >= LIMIT) extra(extra,offset);
+            put(directory,CENTRAL,4); put(directory,version,2); put(directory,version,2); put(directory,flags,2);
+            put(directory,method,2); put(directory,0,2); put(directory,33,2); put(directory,crc,4);
+            put(directory,wide?LIMIT:compressed,4); put(directory,wide?LIMIT:size,4);
+            put(directory,name.length,2); put(directory,extra.size(),2);
+            put(directory,0,2); put(directory,0,2); put(directory,0,2); put(directory,0,4);
+            put(directory,Math.min(offset,LIMIT),4); directory.write(name); extra.writeTo(directory);
+            entries = Math.addExact(entries,1);
         }
 
         private long read(Path file, Bytes action) throws IOException {

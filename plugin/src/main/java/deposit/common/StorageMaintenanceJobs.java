@@ -103,12 +103,13 @@ final class StorageMaintenanceJobs {
             boolean removing=stage.cleanupAfter()<=now && !server.storage.importPlans.protectsPackage(id,now);
             if(removing && !stage.cleaned() || stage.inputCleanup()) {
                 String path="staging/exchange/"+RequestContext.uuid(id);
+                if(!"uploading".equals(stage.state())) UploadBinding.forgetStaging(server,id);
                 files.deleteOwnedStagingTree(removing?path:path+"/input");
                 boolean done=exchange.deleteMembers(id)<256;
                 if(done&&removing)done=server.storage.operations.cleanUpload(id,true);
                 stage=stage.cleanup(stage.state(),stage.cleanupAfter(),stage.removeAfter(),!done && stage.inputCleanup(),
                     removing && done);
-                if(!"uploading".equals(stage.state())) server.stagingWriters.remove(id);
+                if(stage.cleaned()) server.storage.admission.closeIfPresent(stage.admissionId());
                 exchange.save(stage,"");
             }
             if(stage.cleaned() && stage.removeAfter()<=now) {

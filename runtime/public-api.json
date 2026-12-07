@@ -3419,6 +3419,41 @@
     "cancellable": true
   },
   {
+    "name": "deposit.exchange.uploadBatch",
+    "args": [
+      {
+        "name": "uploadId",
+        "type": "String",
+        "binding": "uploadId"
+      },
+      {
+        "name": "member",
+        "type": "String",
+        "binding": "member"
+      },
+      {
+        "name": "offset",
+        "type": "Long",
+        "binding": "offset"
+      },
+      {
+        "name": "bytes",
+        "type": "byte[]",
+        "binding": "bytes"
+      }
+    ],
+    "output": "data",
+    "mode": "WRITE",
+    "scope": "exchangeUpload",
+    "action": false,
+    "tokenIndex": 4,
+    "resultColumns": {
+      "data": "Map<String,Object>"
+    },
+    "batchEligible": false,
+    "invocationOwner": "Client"
+  },
+  {
     "name": "deposit.exchange.finishUpload",
     "args": [
       {

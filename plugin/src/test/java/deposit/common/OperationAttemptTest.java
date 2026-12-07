@@ -14,6 +14,7 @@ import deposit.repository.StagedTableRepository.Table;
 import deposit.service.ProcedureService;
 import deposit.service.ResourceService;
 import deposit.service.SessionActionService;
+import java.io.IOException;
 import java.net.SocketAddress;
 import java.nio.file.*;
 import java.time.ZonedDateTime;
@@ -1035,6 +1036,57 @@ class OperationAttemptTest {
         connections.remove(a.execution);
         server.storage.recover();
         assertFalse(Files.exists(incomplete));
+    }
+
+    @Test void bufferedExchangeFinalizesWithoutIntermediateReceipts() throws Exception {
+        Actor actor = actor();
+        Path archive=directory.resolve("buffered-intake.zip");
+        ExchangePackageCodec.write(archive,exchangeManifest(actor.namespace),emptyExchangeGraph(),null,Map.of());
+        byte[] bytes=Files.readAllBytes(archive);
+        int midpoint=bytes.length/2;
+        var stage = tracked(actor, "server", "deposit.exchange.beginUpload", List.of("server", "zip", Map.of("bytes",bytes.length)));
+        assertEquals(16 * 1024 * 1024, ((Number) stage.get("bufferedBatchBytes")).intValue());
+        String upload = (String) stage.get("uploadId");
+        String procedure = "deposit.exchange.uploadBatch";
+        var first=List.<Object>of(upload,"package",0L,Arrays.copyOfRange(bytes,0,midpoint));
+        assertThrows(ExceptionHandler.DepositException.class,()->call(actor,actor.control,procedure,first,null));
+        assertEquals((long)midpoint,call(actor,actor.execution,procedure,first,null).get("nextOffset"));
+        assertThrows(ExceptionHandler.DepositException.class,()->call(actor,actor.execution,procedure,first,null));
+        assertThrows(ExceptionHandler.DepositException.class,()->call(actor,actor.execution,procedure,
+            List.of(upload,"package",(long)midpoint,new byte[bytes.length]),null));
+        var tail=List.<Object>of(upload,"package",(long)midpoint,Arrays.copyOfRange(bytes,midpoint,bytes.length));
+        assertEquals((long)bytes.length,call(actor,actor.execution,procedure,tail,null).get("nextOffset"));
+        assertNull(server.storage.exchange.member(upload,"package"));
+        assertTrue(server.storage.operations.uploadAttempts(upload).isEmpty());
+        assertEquals("uploading",server.storage.exchange.stage(upload).state());
+
+        var ready=tracked(actor,"server","deposit.exchange.finishUpload",List.of(upload));
+        assertEquals((long)bytes.length,ready.get("bytes"));
+        assertEquals("ready",server.storage.exchange.stage(upload).state());
+        assertArrayEquals(bytes,exchangeBytes(actor,ready,"package"));
+    }
+
+    @Test void abandonedBufferedExchangeIsDiscarded() throws Exception {
+        Actor actor=actor();
+        String upload=beginExchange(actor,"server","zip",Map.of("bytes",10L));
+        call(actor,actor.execution,"deposit.exchange.uploadBatch",List.of(upload,"package",0L,new byte[]{1}),null);
+        Path staged=server.storage.files.path("staging/exchange/"+upload+"/package.zip");
+        assertTrue(Files.exists(staged));
+        connections.remove(actor.execution);
+        server.storage.recover();
+        assertFalse(Files.exists(staged));
+        assertThrows(IOException.class,()->server.storage.admission.existing(server.storage.exchange.stage(upload).admissionId()));
+    }
+
+    @Test void sizedExchangeRejectsShortZip() throws Exception {
+        Actor actor = actor();
+        Path archive=directory.resolve("short-intake.zip");
+        ExchangePackageCodec.write(archive,exchangeManifest(actor.namespace),emptyExchangeGraph(),null,Map.of());
+        byte[] bytes=Files.readAllBytes(archive);
+        String upload=beginExchange(actor,"server","zip",Map.of("bytes",bytes.length+1L));
+        call(actor,actor.execution,"deposit.exchange.uploadBatch",List.of(upload,"package",0L,bytes),null);
+        assertThrows(ExceptionHandler.DepositException.class,()->tracked(actor,"server","deposit.exchange.finishUpload",List.of(upload)));
+        assertNull(server.storage.exchange.stage(upload).grant());
     }
 
     @Test void startupPreservesCommitAndFencesAbandonedWork() throws Exception {

@@ -276,6 +276,10 @@ public final class DepositAPI extends BaseAPI {
  public Stream<PublicResults.DataRow> exchangeUploadchunk(@Name("uploadId") String uploadId, @Name("member") String member, @Name("offset") Long offset, @Name("bytesBase64") String bytesBase64, @Name("token") String token, @Name(value="operationId", defaultValue="null") Object operationId) {
   return invokePublic(token,"deposit.exchange.uploadChunk",Arrays.asList(uploadId, member, offset, bytesBase64),operationId).map(PublicResults::data);
  }
+ @Procedure(name="deposit.exchange.uploadBatch",mode=Mode.WRITE)
+ public Stream<PublicResults.DataRow> exchangeUploadBatch(@Name("uploadId") String uploadId, @Name("member") String member, @Name("offset") Long offset, @Name("bytes") byte[] bytes, @Name("token") String token) {
+  return invokePublic(token,"deposit.exchange.uploadBatch",Arrays.asList(uploadId, member, offset, bytes)).map(PublicResults::data);
+ }
  @Procedure(name="deposit.exchange.finishUpload",mode=Mode.WRITE)
  public Stream<PublicResults.DataRow> exchangeFinishupload(@Name("uploadId") String uploadId, @Name("token") String token, @Name(value="operationId", defaultValue="null") Object operationId) {
   return invokePublic(token,"deposit.exchange.finishUpload",Arrays.asList(uploadId),operationId).map(PublicResults::data);

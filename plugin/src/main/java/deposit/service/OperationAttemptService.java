@@ -22,7 +22,7 @@ final class OperationAttemptService extends BaseService {
     private static final Set<String> RESOURCE_STEPS = Set.of("deposit.resource.uploadChunk", "deposit.resource.finishUpload", "deposit.resource.abortUpload");
     private static final Set<String> EXCHANGE_STEPS = Set.of("deposit.exchange.uploadChunk","deposit.exchange.finishUpload","deposit.exchange.abortUpload");
     private static final Set<String> SUMMARY_KEYS = Set.of("id", "namespaceId", "revisionId", "targetRevision",
-        "planId", "resultId", "uploadId", "resourceId", "packageId", "tableId", "pruneId", "nextOffset", "bytes", "changed","grant","sha256","expiresAt","memberCount","member","chunkBytes","checksum","state","aborted");
+        "planId", "resultId", "uploadId", "resourceId", "packageId", "tableId", "pruneId", "nextOffset", "bytes", "changed","grant","sha256","expiresAt","memberCount","member","chunkBytes","checksum","state","aborted","bufferedBatchBytes");
     private final OperationRepository attempts;
     private final SessionActionScope scopes;
 
@@ -46,7 +46,7 @@ final class OperationAttemptService extends BaseService {
     }
 
     private static String uploadStepId(String route,List<?> arguments) {
-        if ((RESOURCE_STEPS.contains(route)||EXCHANGE_STEPS.contains(route)) && !arguments.isEmpty()
+        if ((RESOURCE_STEPS.contains(route)||EXCHANGE_STEPS.contains(route)||"deposit.exchange.uploadBatch".equals(route)) && !arguments.isEmpty()
                 && arguments.getFirst() instanceof String id) return id;
         return null;
     }

@@ -1,19 +1,55 @@
 package deposit.common;
 
 import deposit.repository.OperationRepository.Attempt;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.util.Objects;
-import java.util.concurrent.ConcurrentHashMap;
 import org.neo4j.kernel.impl.coreapi.InternalTransaction;
 
 /** Incomplete staging belongs to its original Bolt connection and session. */
 public final class UploadBinding {
     private UploadBinding() {}
 
-    record Writer(String actor, String session, String connection) {}
+    record Writer(String actor, String session, String connection, Archive archive) {}
+
+    /** Accessed under the Exchange stage lock. */
+    public static final class Archive {
+        public final Long length;
+        public FileChannel channel;
+        private ByteBuffer buffer;
+
+        public Archive(Long length) {
+            this.length = length;
+        }
+
+        public void close() throws IOException {
+            buffer = null;
+            if (channel != null) {
+                try { channel.close(); }
+                finally { channel = null; }
+            }
+        }
+
+        public void append(byte[] bytes) throws IOException {
+            if (buffer == null) buffer = ByteBuffer.allocateDirect(1024 * 1024);
+            for (int offset = 0; offset < bytes.length;) {
+                buffer.clear();
+                int count = Math.min(buffer.remaining(), bytes.length - offset);
+                buffer.put(bytes, offset, count).flip();
+                while (buffer.hasRemaining()) channel.write(buffer);
+                offset += count;
+            }
+        }
+    }
 
     public static void bindStaging(RequestContext context, String id) {
+        bindStaging(context, id, null);
+    }
+
+    public static void bindStaging(RequestContext context, String id, Archive archive) {
         if (!context.state.operationClaimed) return;
-        var writer = new Writer(context.actorId, context.state.tokenHash, connection(context));
+        var writer = new Writer(context.actorId, context.state.tokenHash, connection(context), archive);
         context.server.stagingWriters.put(id, writer);
         var committed = new boolean[1];
         context.state.afterCommit.add(() -> committed[0] = true);
@@ -38,7 +74,16 @@ public final class UploadBinding {
     }
 
     public static void forgetStaging(ServerContext server,String id) {
-        server.stagingWriters.remove(id);
+        var writer = server.stagingWriters.remove(id);
+        if (writer != null && writer.archive() != null) {
+            try { writer.archive().close(); }
+            catch (IOException failure) { server.storage.diagnostic = "Exchange upload file close failed"; }
+        }
+    }
+
+    public static Archive archive(ServerContext server, String id) {
+        var writer = server.stagingWriters.get(id);
+        return writer == null ? null : writer.archive();
     }
 
     private static boolean stagingOwnedBy(RequestContext context, String id, String session, String actor) {

@@ -1,4 +1,4 @@
-﻿# Procedure reference
+# Procedure reference
 
 This reference uses optional operation IDs in Cypher. For a packaged release, use the reference bundled with your installation. In the source checkout, the public API catalog at `runtime/public-api.json` lists argument order, scopes, and result columns. The server plugin embeds a copy. Start with the [quickstart](quickstart.md) and its [sample seed script](sample-data/seed.cypher).
 
@@ -1425,13 +1425,14 @@ CALL deposit.utils.wktToCoordinates('POINT (17.1 48.1)', {}, $token) YIELD data 
 
 ## Exchange transfer
 
-Each procedure returns a `data` map. Export and each upload step have their own tracked attempt.
+Each procedure returns a `data` map. Export, upload start, Base64 chunks, finalization and abort have tracked attempts.
 
 | Procedure | Arguments in order | Use |
 | --- | --- | --- |
 | `deposit.exchange.export` | `rootIds, options, token, operationId = null` | Stage an exchange package for transfer. |
 | `deposit.exchange.beginUpload` | `scope, inputKind, metadata, token, operationId = null` | Open an upload for an exchange package. |
 | `deposit.exchange.uploadChunk` | `uploadId, member, offset, bytesBase64, token, operationId = null` | Upload a member's Base64-encoded bytes at the given offset. |
+| `deposit.exchange.uploadBatch` | `uploadId, member, offset, bytes, token` | Buffer raw Bolt bytes and return the next provisional offset. |
 | `deposit.exchange.finishUpload` | `uploadId, token, operationId = null` | Finalize the upload and obtain the staged package. |
 | `deposit.exchange.abortUpload` | `uploadId, token, operationId = null` | Abort the upload. |
 | `deposit.exchange.readChunk` | `packageId, grant, leaseId, member, offset, length, token` | Read a byte range from a member. |
@@ -1441,11 +1442,15 @@ Each procedure returns a `data` map. Export and each upload step have their own 
 
 Use `null` for `rootIds` to export the active Namespace, or a nonempty list of Object UUIDs for a subgraph. For a subgraph, `maxHops` ranges from `0` to `10` and defaults to `3`. `rootClassBoundary` defaults to `true` and prevents traversal across edges between two non-root Objects of the same Class as one of the roots. Whole-Namespace Exchange exports include persistent history when available and require owner access in that case.
 
+The start receipt includes `bufferedBatchBytes`, the maximum binary batch size. Send a Bolt byte array on the original authenticated connection and use the returned `nextOffset` for the next batch. Progress is provisional until `deposit.exchange.finishUpload` validates and flushes the archive and returns the ready package. If the writer connection or server stops first, start a new upload. Use a single upload method per stage.
+
+Servers advertising `sizedExchangeZip` accept an optional nonnegative `bytes` length in ZIP upload metadata and reserve that much space when the upload begins. Use binary batches when declaring the length. Finalization checks the actual length against the declaration.
+
 Use the receiving Namespace UUID as the upload `scope` for an import into that Namespace. Select it before uploading and use a session with editor access. Use `server` for an upload intended for `deposit.import.cloneNamespace`.
 
 | `inputKind` | `metadata` | Upload members |
 | --- | --- | --- |
-| `zip` | `{}` | `package` contains the complete ZIP. |
+| `zip` | `{}` or `{bytes: <ZIP length>}` | `package` contains the complete ZIP. |
 | `snapshot` | `{includeHistory: true}` or `{includeHistory: false}` | `manifest` and `graph`, plus `history` when included and `resources/<sha256>` for the resource contents. Use lowercase SHA-256 hex for each resource member name. |
 
 ### Transfer a ZIP and import into an existing Namespace

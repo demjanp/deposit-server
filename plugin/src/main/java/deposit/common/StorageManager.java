@@ -95,6 +95,7 @@ public final class StorageManager implements AutoCloseable {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt(); throw new IllegalStateException("Resource shutdown interrupted", e);
         }
+        server.stagingWriters.keySet().forEach(id -> UploadBinding.forgetStaging(server,id));
         try { operational.close(); }
         finally { admission.close();content.close(); }
     }
