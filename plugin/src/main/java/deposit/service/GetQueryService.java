@@ -50,7 +50,7 @@ public final class GetQueryService extends BaseService {
         try {
             repository=new GetQueryRepository(c);
             var parsed=QueryParser.parse(string(request.get("query")),this::checkLive);
-            plan=QueryTranslator.translateToCypher(parsed,c.namespaceId,(int)hops,repository::schema,
+            plan=QueryTranslator.translateToCypher(parsed,c.namespaceId,(int)hops,repository::schema,()->repository.classGraph(this::checkLive),
                 request.containsKey("parameters")?ValueCodec.map(request.get("parameters")):Map.of(),this::checkLive);
             checkLive();
         } catch(RuntimeException failure) {

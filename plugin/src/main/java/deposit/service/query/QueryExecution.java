@@ -46,8 +46,12 @@ public final class QueryExecution {
         return StreamSupport.stream(Spliterators.spliteratorUnknownSize(iterator,Spliterator.ORDERED),false).onClose(source::close);
     }
     private int compareRows(Row a,Row b){check.run();for(int i=0;i<plan.order.size();i++){int index=plan.order.get(i);Cell x=a.cells.get(index),y=b.cells.get(index);int cmp=compare(x.type(),x.value(),y.value());if(cmp!=0){if(x.value()!=null&&y.value()!=null&&plan.parsed.order().get(i).descending())cmp=-cmp;return cmp;}}
-        if(a.groupKey!=null)return a.groupKey.compareTo(b.groupKey);for(int i=0;i<a.ids.size();i++){int c=a.ids.get(i).compareTo(b.ids.get(i));if(c!=0)return c;}return 0;}
-    private Cell cell(Projection p,Binding b){return p.field()==null?new Cell("Object",b.objects().get(p.binding()),true):b.cell(p.field());}
+        if(a.groupKey!=null)return a.groupKey.compareTo(b.groupKey);for(int i=0;i<a.ids.size();i++){int c=Comparator.<String>nullsLast(Comparator.naturalOrder()).compare(a.ids.get(i),b.ids.get(i));if(c!=0)return c;}return 0;}
+    private Cell cell(Projection p,Binding b){
+        if(p.field()!=null)return b.cell(p.field());
+        var object=b.objects().get(p.binding());
+        return new Cell("Object",object,object!=null);
+    }
     private Boolean test(Expr e,Binding b){check.run();if(e==null)return true;if(e instanceof Relation r)return (Boolean)b.raw().get(plan.relations.get(r));if(e instanceof Logic l){Boolean x=test(l.left(),b);if(l.op().equals("NOT"))return x==null?null:!x;Boolean y=test(l.right(),b);if(l.op().equals("AND")){if(Boolean.FALSE.equals(x)||Boolean.FALSE.equals(y))return false;if(x==null||y==null)return null;return true;}if(Boolean.TRUE.equals(x)||Boolean.TRUE.equals(y))return true;if(x==null||y==null)return null;return false;}
         Predicate p=(Predicate)e;Cell c=b.cell(plan.predicates.get(p));Object a=c.value(),v=plan.values.get(p);String op=p.op();if(op.startsWith("IS")){boolean result=op.endsWith("MISSING")?!c.present():a==null;return op.contains("NOT")?!result:result;}
         if(op.equals("IN")){if(v==null)return null;boolean unknown=false;for(Object x:(List<?>)v){if(a==null||x==null)unknown=true;else if(equal(c.type(),a,x))return true;}return unknown?null:false;}

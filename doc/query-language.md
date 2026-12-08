@@ -84,6 +84,8 @@ SELECT Specimen AS a, Specimen AS b WHERE a-relatedTo->b
 
 Selected Objects must be connected by explicit relationship predicates or the query's automatic same-Namespace connectivity rule. Disconnected bindings are rejected to prevent accidental Cartesian results.
 
+For implicit queries whose selected Classes are connected by declared Class relationships, the first binding acts as the root. Other selections follow the shortest declared Class paths from that root, within the automatic hop bound. A selection without a matching Object along those paths returns null with its presence flag unset. Explicit relationship predicates match the Object paths specified in the query.
+
 ## Large results
 
 `deposit.get.query` streams results. Set `timeoutMs` to a positive number of milliseconds for a request deadline. The default `0` leaves the deadline unset. Use `deposit.get.queryPage` for cursor paging. Pass the same query, parameters, and options when requesting the next page and supply the cursor from the previous response. The default page size is 200 and the maximum is 1,000. Cursors bind to the actor, Namespace, query, and revision. After a revision conflict, refresh and start a new page request.

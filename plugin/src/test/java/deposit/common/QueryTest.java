@@ -19,6 +19,27 @@ class QueryTest {
         assertEquals(25,relation.max());
     }
     @Test void scopeAndConnectivity(){var p=plan("SELECT A.Code WHERE A-r->B AND A-s->B",Map.of());System.out.println("Query generated Cypher: "+p.cypher+" parameters="+p.parameters);assertEquals(1,p.bindings.size());assertEquals(2,p.relations.size());assertThrows(ExceptionHandler.DepositException.class,()->plan("SELECT A,B WHERE A-r->B OR A.Code='x'",Map.of()));assertEquals(2,plan("SELECT A AS a, A AS b WHERE a-r->b",Map.of()).bindings.size());}
+    @Test void implicitPathsUseClassRoutesAndFilterTheRootBeforeExpansion() {
+        var parsed=QueryParser.parse("SELECT Inventory.Code, Shelf.Code WHERE Inventory.Code=$key");
+        var graph=Map.of("Inventory",Set.of("Location"),"Location",Set.of("Inventory","Shelf"),"Shelf",Set.of("Location"));
+        var schema=(java.util.function.Function<String,ClassInfo>) name->new ClassInfo(name,Map.of("Code","String"));
+        var plan=QueryTranslator.translateToCypher(parsed,"ns",2,schema,()->graph,Map.of("key","target"),()->{});
+        assertTrue(plan.cypher.contains(",value:$"));
+        assertTrue(plan.cypher.contains("RETURN o0 ORDER BY o0.id"));
+        assertEquals(List.of(new ImplicitRoute("Shelf",List.of(List.of("Location"),List.of("Shelf")))),
+            plan.executionPlan().implicitRoutes());
+        assertTrue(plan.parameters.containsValue("target"));
+        assertFalse(plan.cypher.contains("target"));
+        assertEquals(List.of(new ImplicitRoute("Shelf",List.of())),QueryTranslator
+            .translateToCypher(parsed,"ns",1,schema,()->graph,Map.of("key","target"),()->{})
+            .executionPlan().implicitRoutes());
+    }
+    @Test void predicatesUnderDisjunctionOrNegationStayInTheTypedFilter() {
+        var plan=plan("SELECT A.Code WHERE A.Code='first' AND (A.Code='second' OR NOT A.Code='third')",Map.of());
+        assertTrue(plan.parameters.containsValue("first"));
+        assertFalse(plan.parameters.containsValue("second"));
+        assertFalse(plan.parameters.containsValue("third"));
+    }
     @Test void collectIsStandaloneAndTypePreserving(){var p=plan("SELECT COLLECT(A.Bag) AS value",Map.of());assertTrue(p.collect);assertFalse(p.aggregate);assertEquals("DDict",p.columns().getFirst().get("type"));assertThrows(ExceptionHandler.DepositException.class,()->plan("SELECT COLLECT(A.N) AS n,A",Map.of()));assertThrows(ExceptionHandler.DepositException.class,()->plan("SELECT COLLECT(A) AS n",Map.of()));assertEquals(2,run("SELECT COLLECT(A.N) AS n",Arrays.asList(1L,null,1L)).size());assertEquals(1,run("SELECT COLLECT(DISTINCT A.N) AS n",Arrays.asList(1L,null,1L)).size());}
     @Test void aggregateTypesAndFixedNumbers(){var values=List.<Object>of(10.0,20.0);assertEquals(30.0,run("SELECT SUM(A.Mass) AS n",values).getFirst().cells().getFirst().value());assertEquals(12.5,run("SELECT PERCENTILE(A.Mass,0.25) AS n",values).getFirst().cells().getFirst().value());assertEquals(Math.sqrt(50),((Number)run("SELECT STDEV(A.Mass) AS n",values).getFirst().cells().getFirst().value()).doubleValue(),1e-12);assertEquals("Float",plan("SELECT AVG(A.N) AS n",Map.of()).columns().getFirst().get("type"));}
     @Test void emptyAggregatesAndOverflow(){assertEquals(0L,run("SELECT SUM(A.N) AS n",List.of()).getFirst().cells().getFirst().value());assertNull(run("SELECT AVG(A.N) AS n",List.of()).getFirst().cells().getFirst().value());assertTrue(run("SELECT COLLECT(A.N) AS n",List.of()).isEmpty());assertThrows(ExceptionHandler.DepositException.class,()->run("SELECT SUM(A.N) AS n",List.of(Long.MAX_VALUE,1L)));assertThrows(ExceptionHandler.DepositException.class,()->run("SELECT SUM(A.Mass) AS n",List.of(Double.MAX_VALUE,Double.MAX_VALUE)));}

@@ -4,8 +4,10 @@ import deposit.common.*;
 import deposit.common.QueryContracts.ClassInfo;
 import deposit.common.QueryContracts.ExecutionPlan;
 import deposit.common.QueryContracts.Field;
+import deposit.common.QueryContracts.ImplicitRoute;
 import java.util.*;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import static deposit.service.query.QueryParser.*;
 
 /** Typed logical plan and parameterized relational core; no database access. */
@@ -18,15 +20,18 @@ public final class QueryTranslator {
         public final List<Field> fields=new ArrayList<>();public final List<Projection> projections=new ArrayList<>();
         public final Map<Predicate,Field> predicates=new IdentityHashMap<>();public final Map<Predicate,Object> values=new IdentityHashMap<>();
         public final Map<Relation,String> relations=new IdentityHashMap<>();public final List<Integer> order=new ArrayList<>();
+        private List<ImplicitRoute> implicitRoutes=List.of();
         public boolean aggregate,collect;public List<Map<String,Object>> columns(){return projections.stream().map(p->Json.map("name",p.name,"type",p.type)).toList();}
-        public ExecutionPlan executionPlan(){return new ExecutionPlan(cypher,parameters,bindings,fields);}
+        public ExecutionPlan executionPlan(){return new ExecutionPlan(cypher,parameters,bindings,fields,implicitRoutes);}
         QueryPlan(ParsedQuery p){parsed=p;}
     }
     private final QueryPlan plan;private final Function<String,ClassInfo> schema;private final Runnable check;
+    private final Supplier<Map<String,Set<String>>> classGraph;
     private final Map<String,ClassInfo> classes=new HashMap<>();private final Map<String,String> aliases=new LinkedHashMap<>();private final Map<String,Ref> scalars=new HashMap<>();
     private final Map<String,Object> input;private final Map<String,String> parameterTypes=new HashMap<>();private final Set<String> used=new HashSet<>();private int count;
-    private QueryTranslator(ParsedQuery parsed,Function<String,ClassInfo> schema,Map<String,Object> input,Runnable check){plan=new QueryPlan(parsed);this.schema=schema;this.input=input;this.check=check;}
-    public static QueryPlan translateToCypher(ParsedQuery parsed,String namespace,int maxHops,Function<String,ClassInfo> schema,Map<String,Object> parameters,Runnable check){return new QueryTranslator(parsed,schema,parameters,check).translate(namespace,maxHops);}
+    private QueryTranslator(ParsedQuery parsed,Function<String,ClassInfo> schema,Supplier<Map<String,Set<String>>> classGraph,Map<String,Object> input,Runnable check){plan=new QueryPlan(parsed);this.schema=schema;this.classGraph=classGraph;this.input=input;this.check=check;}
+    public static QueryPlan translateToCypher(ParsedQuery parsed,String namespace,int maxHops,Function<String,ClassInfo> schema,Map<String,Object> parameters,Runnable check){return translateToCypher(parsed,namespace,maxHops,schema,Map::of,parameters,check);}
+    public static QueryPlan translateToCypher(ParsedQuery parsed,String namespace,int maxHops,Function<String,ClassInfo> schema,Supplier<Map<String,Set<String>>> classGraph,Map<String,Object> parameters,Runnable check){return new QueryTranslator(parsed,schema,classGraph,parameters,check).translate(namespace,maxHops);}
     private ClassInfo clazz(String name){check.run();return classes.computeIfAbsent(name,schema);}
     private String param(Object value){String key="q"+count++;plan.parameters.put(key,value);return "$"+key;}
     private String binding(String name){if(aliases.containsKey(name)){plan.bindings.putIfAbsent(name,aliases.get(name));return name;}
@@ -50,14 +55,89 @@ public final class QueryTranslator {
         for(Order order:plan.parsed.order()){int found=-1;for(int i=0;i<plan.projections.size();i++){Projection p=plan.projections.get(i);if(order.ref().field()==null&&order.ref().object().equals(p.name)||order.ref().equals(p.item.ref())&&p.item.function()==null){if(found!=-1)throw invalid("Ambiguous ORDER BY");found=i;}}
             if(found<0)throw invalid("ORDER BY must reference a selected item");if(!comparable(plan.projections.get(found).type))throw typeError("Column is not orderable");plan.order.add(found);}
         var variables=new LinkedHashMap<String,String>();int n=0;for(String b:plan.bindings.keySet())variables.put(b,"o"+n++);
-        var sql=new StringBuilder("CYPHER 25 MATCH ");var matches=new ArrayList<String>();for(var e:variables.entrySet()){String classId=clazz(plan.bindings.get(e.getKey())).id();matches.add("(scope:Namespace {id:$namespaceId})-[:CONTAINS]->("+e.getValue()+":Object:DepositLive {namespaceId:$namespaceId})-[:MEMBER_OF {namespaceId:$namespaceId}]->(:Class:DepositLive {namespaceId:$namespaceId,id:"+param(classId)+"})<-[:CONTAINS]-(scope)");}sql.append(String.join(" MATCH ",matches));
         var relations=new ArrayList<Relation>();gather(plan.parsed.where(),relations);
-        if(relations.isEmpty()&&variables.size()>1){String first=variables.keySet().iterator().next();var auto=new ArrayList<String>();for(String b:variables.keySet())if(!b.equals(first))auto.add(relation(new Relation(first,b,null,1,maxHops,0),variables));sql.append(" WHERE ").append(String.join(" AND ",auto));}
-        else if(!relations.isEmpty())validateConnectivity(plan.parsed.where(),variables.keySet());
-        for(Field f:plan.fields){String v=variables.get(f.binding());sql.append(" OPTIONAL MATCH (").append(v).append(")-[:HAS_DESCRIPTOR]->(").append(f.variable()).append(":Descriptor:DepositLive {namespaceId:$namespaceId,ownerId:").append(v).append(".id,name:").append(param(f.name())).append("})");}
-        var returns=new ArrayList<String>();returns.addAll(variables.values());for(Field f:plan.fields)returns.add(f.variable());
+        String first=variables.keySet().iterator().next();
+        var routes=relations.isEmpty()&&variables.size()>1?implicitRoutes(first,maxHops):List.<ImplicitRoute>of();
+        plan.implicitRoutes=routes;
+        var sql=new StringBuilder("CYPHER 25");
+        if(routes.isEmpty()) {
+            variables.forEach((name,variable)->appendMembership(sql,variable,clazz(plan.bindings.get(name)).id()));
+        } else {
+            appendMembership(sql,variables.get(first),clazz(plan.bindings.get(first)).id());
+        }
+        var filters=new LinkedHashMap<Field,Object>();
+        collectRequiredEqualities(plan.parsed.where(),filters);
+        if(!routes.isEmpty())filters.keySet().removeIf(field->!field.binding().equals(first));
+        filters.forEach((field,value)->appendDescriptor(sql,variables.get(field.binding()),field,value));
+        if(routes.isEmpty()&&relations.isEmpty()&&variables.size()>1) {
+            var auto=new ArrayList<String>();for(String b:variables.keySet())if(!b.equals(first))auto.add(relation(new Relation(first,b,null,1,maxHops,0),variables));
+            sql.append(" WHERE ").append(String.join(" AND ",auto));
+        } else if(!relations.isEmpty()) {
+            validateConnectivity(plan.parsed.where(),variables.keySet());
+        }
+        var objectVariables=routes.isEmpty()?List.copyOf(variables.values()):List.of(variables.get(first));
+        var returns=new ArrayList<>(objectVariables);
         for(Relation r:relations){String key="r"+plan.relations.size();plan.relations.put(r,key);returns.add(relation(r,variables)+" AS "+key);}
-        sql.append(" RETURN ").append(String.join(",",returns)).append(" ORDER BY ").append(String.join(",",variables.values().stream().map(v->v+".id").toList()));plan.cypher=sql.toString();return plan;
+        sql.append(" RETURN ").append(String.join(",",returns)).append(" ORDER BY ").append(String.join(",",objectVariables.stream().map(v->v+".id").toList()));plan.cypher=sql.toString();return plan;
+    }
+    private void appendMembership(StringBuilder sql,String variable,String classId) {
+        sql.append(" MATCH (scope:Namespace {id:$namespaceId})-[:CONTAINS]->(").append(variable)
+            .append(":Object:DepositLive {namespaceId:$namespaceId})-[:MEMBER_OF {namespaceId:$namespaceId}]->")
+            .append("(:Class:DepositLive {namespaceId:$namespaceId,id:").append(param(classId)).append("})<-[:CONTAINS]-(scope)");
+    }
+    private void collectRequiredEqualities(Expr expr,Map<Field,Object> filters) {
+        if(expr instanceof Logic logic&&logic.op().equals("AND")) {
+            collectRequiredEqualities(logic.left(),filters);
+            collectRequiredEqualities(logic.right(),filters);
+        } else if(expr instanceof Predicate predicate&&predicate.op().equals("=")) {
+            Field field=plan.predicates.get(predicate);
+            if(field.type().equals("String")&&plan.values.get(predicate) instanceof String value)filters.putIfAbsent(field,value);
+        }
+    }
+    private void appendDescriptor(StringBuilder sql,String owner,Field field,Object value) {
+        sql.append(" MATCH (").append(owner).append(")-[:HAS_DESCRIPTOR]->(")
+            .append(field.variable()).append(":Descriptor:DepositLive {namespaceId:$namespaceId,ownerId:")
+            .append(owner).append(".id,name:").append(param(field.name())).append(",value:").append(param(value)).append("})");
+    }
+    private List<ImplicitRoute> implicitRoutes(String first,int maxHops) {
+        Map<String,Set<String>> graph=classGraph.get();
+        String root=clazz(plan.bindings.get(first)).id();
+        var routes=new ArrayList<ImplicitRoute>();
+        for(var binding:plan.bindings.entrySet()) {
+            if(binding.getKey().equals(first))continue;
+            String target=clazz(binding.getValue()).id();
+            var distance=new HashMap<String,Integer>();
+            var queue=new ArrayDeque<String>();
+            distance.put(target,0);
+            queue.add(target);
+            while(!queue.isEmpty()&&!distance.containsKey(root)) {
+                check.run();
+                String node=queue.remove();
+                for(String neighbor:graph.getOrDefault(node,Set.of())) {
+                    check.run();
+                    if(distance.putIfAbsent(neighbor,distance.get(node)+1)==null)queue.add(neighbor);
+                }
+            }
+            Integer hops=distance.get(root);
+            if(hops==null||hops==0)return List.of();
+            if(hops>maxHops) {
+                routes.add(new ImplicitRoute(binding.getKey(),List.of()));
+                continue;
+            }
+            var layers=new ArrayList<List<String>>(hops);
+            Set<String> frontier=Set.of(root);
+            for(int step=hops-1;step>=0;step--) {
+                var next=new TreeSet<String>();
+                for(String node:frontier)for(String neighbor:graph.get(node)) {
+                    check.run();
+                    if(Objects.equals(distance.get(neighbor),step))next.add(neighbor);
+                }
+                layers.add(List.copyOf(next));
+                frontier=next;
+            }
+            routes.add(new ImplicitRoute(binding.getKey(),List.copyOf(layers)));
+        }
+        return routes;
     }
     private void resolvePredicates(Expr expr){check.run();if(expr instanceof Logic l){resolvePredicates(l.left());if(l.right()!=null)resolvePredicates(l.right());}else if(expr instanceof Predicate p){Field f=field(p.ref());plan.predicates.put(p,f);if(!p.op().startsWith("IS")){if(Set.of("<",">","<=",">=").contains(p.op())&&!comparable(f.type()))throw typeError("Descriptor supports equality only");Object value=normalize(p.value(),f.type(),p.op().equals("IN"));plan.values.put(p,value);}}}
     private Object normalize(Object value,String type,boolean list){if(value instanceof Parameter p){used.add(p.name());if(!input.containsKey(p.name()))throw invalid("Missing query parameter: "+p.name());String usage=type+(list?"[]":"");if(parameterTypes.putIfAbsent(p.name(),usage)!=null&&!parameterTypes.get(p.name()).equals(usage))throw typeError("Parameter used with incompatible types");value=input.get(p.name());}
