@@ -46,7 +46,7 @@ class StorageAdmissionTest {
         }
     }
 
-    @Test void concurrentCapacityChecksFailFastInsteadOfWaitingUnderDomainLocks()throws Exception {
+    @Test void concurrentCapacityChecksResumeAfterAdmissionContention()throws Exception {
         var insideCapacityCheck=new CountDownLatch(1);
         var releaseCapacityCheck=new CountDownLatch(1);
         var volumes=new StorageVolumeIdentity(new StorageVolumeIdentity.WindowsApi(){
@@ -69,20 +69,14 @@ class StorageAdmissionTest {
             try {
                 var checking=pool.submit(()->admission.acquire("checking","resource-upload",Map.of(root,1L)));
                 assertTrue(insideCapacityCheck.await(10,TimeUnit.SECONDS),"first admission did not enter capacity check");
-                var growing=pool.submit(()->{
-                    try{admission.grow(existing,Map.of(root,1L));return false;}
-                    catch(StorageAdmission.StoragePressureException expected){return "Storage admission is busy".equals(expected.getMessage());}
-                });
-                var acquiring=pool.submit(()->{
-                    try{admission.acquire("new","resource-upload",Map.of(root,1L));return false;}
-                    catch(StorageAdmission.StoragePressureException expected){return "Storage admission is busy".equals(expected.getMessage());}
-                });
-                assertTrue(growing.get(250,TimeUnit.MILLISECONDS),"grow must report busy immediately");
-                assertTrue(acquiring.get(250,TimeUnit.MILLISECONDS),"acquire must report busy immediately");
+                var growing=pool.submit(()->{admission.grow(existing,Map.of(root,1L));return null;});
+                var acquiring=pool.submit(()->admission.acquire("new","resource-upload",Map.of(root,1L)));
+                assertThrows(java.util.concurrent.TimeoutException.class,()->growing.get(250,TimeUnit.MILLISECONDS));
+                assertFalse(acquiring.isDone());
                 releaseCapacityCheck.countDown();
                 var checked=checking.get(10,TimeUnit.SECONDS);
-                admission.grow(existing,Map.of(root,1L));
-                var acquired=admission.acquire("new","resource-upload",Map.of(root,1L));
+                growing.get(10,TimeUnit.SECONDS);
+                var acquired=acquiring.get(10,TimeUnit.SECONDS);
                 admission.close(checked);
                 admission.close(acquired);
                 admission.close(existing);

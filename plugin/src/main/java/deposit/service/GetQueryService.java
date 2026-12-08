@@ -14,7 +14,6 @@ import org.neo4j.graphdb.Node;
 
 /** Authenticated, revision-bound query lifetime; repository owns the graph cursor. */
 public final class GetQueryService extends BaseService {
-    private static final long DEFAULT_MAX_HOPS=16L;
     private static final long PREVIOUS_DEFAULT_MAX_HOPS=3L;
     private static final ScheduledThreadPoolExecutor DEADLINES;
     static {DEADLINES=new ScheduledThreadPoolExecutor(1,r->{Thread t=new Thread(r,"deposit-query-deadlines");t.setDaemon(true);return t;});DEADLINES.setRemoveOnCancelPolicy(true);}

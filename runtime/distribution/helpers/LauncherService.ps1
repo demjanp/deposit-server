@@ -185,7 +185,7 @@ function Service([string]$Operation,$State,[string]$StatePath,[string]$PackageRo
         $lifecycleLock=if($service){Enter-ActiveSuiteLifecycle $suiteJournal $PackageRoot $State}else{$null}
         try {
             $service=Get-Service -Name $State.serviceName -ErrorAction SilentlyContinue
-            if($service -and $service.Status -ne 'Stopped'){$serviceIdentity=Get-DepositServiceIncarnation $State;$drain=Drain-ServiceInstallation $State $serviceIdentity;Assert-DepositServiceIncarnation $State $serviceIdentity $drain;Stop-Service -Name $State.serviceName -ErrorAction Stop; $service.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(60))}
+            if($service -and $service.Status -ne 'Stopped'){$serviceIdentity=Get-DepositServiceIncarnation $State;$drain=Drain-ServiceInstallation $State $serviceIdentity;Assert-DepositServiceIncarnation $State $serviceIdentity $drain;Stop-Service -Name $State.serviceName -ErrorAction Stop; $service.WaitForStatus('Stopped')}
             & $neo4j windows-service uninstall
             if($LASTEXITCODE -ne 0){Fail 'Neo4j Windows service removal failed'}
             $null=Set-DepositSecretIdentity $State ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
@@ -209,7 +209,7 @@ function Service([string]$Operation,$State,[string]$StatePath,[string]$PackageRo
         $lifecycleLock=if($service){Enter-ActiveSuiteLifecycle $suiteJournal $PackageRoot $State}else{$null}
         try {
             $service=Get-Service -Name $State.serviceName -ErrorAction SilentlyContinue
-            if($service -and $service.Status -ne 'Stopped'){$serviceIdentity=Get-DepositServiceIncarnation $State;$drain=Drain-ServiceInstallation $State $serviceIdentity;Assert-DepositServiceIncarnation $State $serviceIdentity $drain;Stop-Service -Name $State.serviceName -ErrorAction Stop;$service.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(60))}
+            if($service -and $service.Status -ne 'Stopped'){$serviceIdentity=Get-DepositServiceIncarnation $State;$drain=Drain-ServiceInstallation $State $serviceIdentity;Assert-DepositServiceIncarnation $State $serviceIdentity $drain;Stop-Service -Name $State.serviceName -ErrorAction Stop;$service.WaitForStatus('Stopped')}
         } finally {if($lifecycleLock){$lifecycleLock.Dispose()}}
         return
     }

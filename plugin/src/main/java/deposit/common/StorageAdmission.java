@@ -34,7 +34,6 @@ public final class StorageAdmission implements AutoCloseable {
     private final ReentrantLock stateLock=new ReentrantLock(true);
     private final ReentrantLock operationalWriter=new ReentrantLock(true);
     private Map<String,Long> operationalCommitments=Map.of();
-    private final Map<String,ReentrantLock> volumeLocks=new ConcurrentHashMap<>();
 
     public StorageAdmission(Path privateResourceRoot,String serverRunId)throws IOException {this(privateResourceRoot,serverRunId,new StorageVolumeIdentity());}
     StorageAdmission(Path privateResourceRoot,String serverRunId,StorageVolumeIdentity volumes)throws IOException {
@@ -54,7 +53,7 @@ public final class StorageAdmission implements AutoCloseable {
         for(var commitment:commitments.entrySet()){long bytes=commitment.getValue();if(bytes<0)throw new IllegalArgumentException("Negative storage commitment");StorageVolumeIdentity.Identity identity=volumes.resolve(commitment.getKey());ref.put(identity.deviceId(),VolumeRef.from(identity));reserved.merge(identity.deviceId(),bytes,StorageAdmission::addExact);}
         StorageVolumeIdentity.Identity metadataVolume=volumes.resolve(directory);ref.putIfAbsent(metadataVolume.deviceId(),VolumeRef.from(metadataVolume));
         reserved.merge(metadataVolume.deviceId(),BOOKKEEPING_BYTES,StorageAdmission::addExact);
-        var lockIds=sorted(ref.keySet());withLocks(lockIds,()->checkCapacity(ref,reserved,null));
+        checkCapacity(ref,reserved,null);
         var reservation=new Reservation(id,ownerKind,ownerId,operationId,purpose,serverRunId,ref,reserved,new LinkedHashMap<>(writeIntent),false);
         persist(reservation);reservations.put(id,reservation);return reservation;
         }finally{stateLock.unlock();}
@@ -101,14 +100,7 @@ public final class StorageAdmission implements AutoCloseable {
         }
     }
 
-    static int waitMillis(int defaultMillis) {
-        int value = Integer.parseInt(System.getProperty("deposit.storage.waitMillis", Integer.toString(defaultMillis)));
-        if (value < 0) throw new IllegalArgumentException("deposit.storage.waitMillis must be nonnegative");
-        return value;
-    }
-
     private static long checkpointGrowth(Path wal) throws IOException {
-        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMillis(500));
         for (;;) {
             try {
                 return Files.size(wal);
@@ -116,13 +108,14 @@ public final class StorageAdmission implements AutoCloseable {
                 return 0;
             } catch (AccessDeniedException denied) {
                 // Windows can briefly deny a WAL attribute read. Retry before any SQLite write.
-                long remaining = deadline - System.nanoTime();
-                if (remaining <= 0) throw denied;
                 try {
-                    TimeUnit.NANOSECONDS.sleep(Math.min(TimeUnit.MILLISECONDS.toNanos(50), remaining));
+                    TimeUnit.MILLISECONDS.sleep(50);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
-                    throw new StoragePressureException("Storage admission was interrupted");
+                    var failure = new java.io.InterruptedIOException("WAL metadata read was interrupted");
+                    failure.initCause(interrupted);
+                    failure.addSuppressed(denied);
+                    throw failure;
                 }
             }
         }
@@ -189,7 +182,7 @@ public final class StorageAdmission implements AutoCloseable {
         lockForAdmission();try{
         requireActive(reservation);var updated=new LinkedHashMap<String,Long>();var refs=new LinkedHashMap<>(reservation.volumes);
         for(var request:additional.entrySet()){long bytes=request.getValue();if(bytes<0)throw new IllegalArgumentException("Negative storage commitment");var identity=volumes.resolve(request.getKey());refs.put(identity.deviceId(),VolumeRef.from(identity));updated.merge(identity.deviceId(),bytes,StorageAdmission::addExact);}
-        var lockIds=sorted(updated.keySet());withLocks(lockIds,()->checkCapacity(refs,updated,reservation));
+        checkCapacity(refs,updated,reservation);
         if(!reservation.volumes.equals(refs)){
             reservation.volumes.clear();reservation.volumes.putAll(refs);persist(reservation);
         }
@@ -303,34 +296,14 @@ public final class StorageAdmission implements AutoCloseable {
         }
     }
     private static long addExact(long left,long right){try{return Math.addExact(left,right);}catch(ArithmeticException e){throw new StoragePressureException("Storage commitment is not representable");}}
-    private static List<String> sorted(java.util.Collection<String> ids){return ids.stream().sorted().toList();}
-    private void withLocks(List<String> ids,IoAction action)throws IOException {
-        var acquired=new ArrayList<ReentrantLock>();
-        long deadline=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(waitMillis(0));
-        try {
-            for(String id:ids) {
-                var lock=volumeLocks.computeIfAbsent(id,key->new ReentrantLock());
-                if(!lock.tryLock(Math.max(0,deadline-System.nanoTime()),TimeUnit.NANOSECONDS))
-                    throw new StoragePressureException("Storage admission is busy");
-                acquired.add(lock);
-            }
-            action.run();
-        } catch(InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            throw new StoragePressureException("Storage admission was interrupted");
-        } finally {
-            for(int i=acquired.size()-1;i>=0;i--)acquired.get(i).unlock();
-        }
-    }
     private void lockForAdmission(){
         try {
-            if(!stateLock.tryLock(waitMillis(100),TimeUnit.MILLISECONDS))throw new StoragePressureException("Storage admission is busy");
+            stateLock.lockInterruptibly();
         }catch(InterruptedException interrupted){
             Thread.currentThread().interrupt();
             throw new StoragePressureException("Storage admission was interrupted");
         }
     }
-    @FunctionalInterface private interface IoAction {void run()throws IOException;}
     private void requireActive(Reservation reservation)throws IOException {if(reservation==null||reservation.closed||reservations.get(reservation.id)!=reservation)throw new IOException("Storage reservation is not active");}
 
     private void persist(Reservation reservation)throws IOException {

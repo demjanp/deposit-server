@@ -34,7 +34,7 @@ class ResourceRepositoryImportPublicationTest {
 
     @Test void sequentialUnequalPublicationsPreserveCapacityForLaterStaging()throws Exception {
         Path first=stage("first.txt","0123456789"),second=stage("second.txt","abcdefg");
-        var firstContent=content(first,"first.txt");var secondContent=content(second,"second.txt");
+        var firstContent=content(first);var secondContent=content(second);
         String scope=UUID.randomUUID().toString(),actor=UUID.randomUUID().toString(),operation=UUID.randomUUID().toString();
         var reservation=storage.admission.acquire("import-apply",ImportWriteBudget.reservationOwnerId(scope,actor,operation),operation,"resource-expansion",Map.of(storage.files.root,17L),Json.map("receiptScope",scope,"actorId",actor,"operationId",operation));
         try(var tx=database.beginTx()) {
@@ -90,5 +90,5 @@ class ResourceRepositoryImportPublicationTest {
     }
 
     private Path stage(String name,String value)throws Exception{Path path=storage.files.path("staging/imports/"+name);Files.createDirectories(path.getParent());Files.writeString(path,value);return path;}
-    private ResourceStorage.Content content(Path path,String name)throws Exception{String checksum=ResourceFiles.checksum(path);return new ResourceStorage.Content(UUID.nameUUIDFromBytes(checksum.getBytes()).toString(),ResourceFiles.filename(name,checksum),Files.size(path),checksum);}
+    private ResourceStorage.Content content(Path path)throws Exception{String checksum=ResourceFiles.checksum(path);return new ResourceStorage.Content(UUID.nameUUIDFromBytes(checksum.getBytes()).toString(),ResourceFiles.payloadFilename(checksum),Files.size(path),checksum);}
 }

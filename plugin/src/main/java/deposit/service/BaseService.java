@@ -8,6 +8,7 @@ import org.neo4j.graphdb.*;
 import org.neo4j.kernel.impl.coreapi.InternalTransaction;
 
 public abstract class BaseService {
+    protected static final long DEFAULT_MAX_HOPS = 16;
     protected final RequestContext c;
     protected final CoreRepository repo;
     protected BaseService(RequestContext context) {c=context;repo=new CoreRepository(context);}

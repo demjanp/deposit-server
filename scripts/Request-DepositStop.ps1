@@ -95,7 +95,7 @@ function Assert-DepositStopIdentity($Identity) {
     return $true
 }
 function Request-DepositStop {
-    param([Parameter(Mandatory=$true)][string]$Neo4jHome,[Parameter(Mandatory=$true)][int]$TargetProcessId,[string]$ServiceName,[string]$ServiceAccount,[ValidateRange(1,300)][int]$TimeoutSeconds=240)
+    param([Parameter(Mandatory=$true)][string]$Neo4jHome,[Parameter(Mandatory=$true)][int]$TargetProcessId,[string]$ServiceName,[string]$ServiceAccount)
     $installation=[IO.Path]::GetFullPath($Neo4jHome).TrimEnd('\')
     if([bool]$ServiceName -ne [bool]$ServiceAccount){throw 'Both service name and service account are required for a service drain'}
     if($ServiceName){
@@ -128,9 +128,8 @@ function Request-DepositStop {
         $partialAcl=Get-Acl -LiteralPath $partial;$partialAcl.SetOwner([System.Security.Principal.SecurityIdentifier]$operatorSid);Set-Acl -LiteralPath $partial -AclObject $partialAcl
         [IO.File]::Move($partial,$path)
     }finally{if(Test-Path -LiteralPath $partial){Remove-Item -LiteralPath $partial}}
-    $deadline=[DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     $ackPath=Join-Path $runDirectory "ack-$requestId.json"
-    while([DateTime]::UtcNow -lt $deadline){
+    while($true){
         if(Test-Path -LiteralPath $ackPath){
             $ack=Read-DepositControlRecord $ackPath $allowed
             foreach($key in $request.Keys){if([string]$ack.$key -cne [string]$request[$key]){throw 'Stale or mismatched Deposit drain acknowledgement'}}
@@ -149,5 +148,4 @@ function Request-DepositStop {
         if(!$current -or ([DateTimeOffset]$current.CreationDate.ToUniversalTime()).ToUnixTimeMilliseconds() -ne $startMillis){throw 'Owned Deposit process exited during its drain'}
         Start-Sleep -Milliseconds 100
     }
-    throw 'Deposit cleanup timed out; the runtime was not signalled and admission remains closed'
 }

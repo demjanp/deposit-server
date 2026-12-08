@@ -57,7 +57,7 @@ For bounded paths, give both limits:
 SELECT Specimen.Code WHERE Specimen-*1..3->Context
 ```
 
-Explicit paths use caller-supplied positive hop bounds. Automatic connectivity defaults to `maxHops: 16`; pass a positive integer to change it.
+Explicit paths use caller-supplied positive hop bounds. Automatic connectivity and subgraph export share a default of 16 hops. For automatic connectivity, pass a positive integer to change it.
 
 ## Aggregate and sort
 

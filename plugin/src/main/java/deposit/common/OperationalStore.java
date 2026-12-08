@@ -17,6 +17,7 @@ import deposit.repository.PruneRepository;
 import org.neo4j.kernel.internal.GraphDatabaseAPI;
 import org.neo4j.storageengine.api.StorageEngine;
 import org.neo4j.storageengine.api.StoreId;
+import org.sqlite.BusyHandler;
 import org.sqlite.SQLiteErrorCode;
 import org.sqlite.SQLiteException;
 
@@ -115,9 +116,15 @@ public final class OperationalStore implements AutoCloseable {
         var settings = new org.sqlite.SQLiteConfig();
         if (!create) settings.resetOpenMode(org.sqlite.SQLiteOpenMode.CREATE);
         settings.enforceForeignKeys(true);
-        settings.setBusyTimeout(StorageAdmission.waitMillis(1000));
         settings.setSynchronous(org.sqlite.SQLiteConfig.SynchronousMode.FULL);
-        return settings.createConnection("jdbc:sqlite:" + path);
+        var connection = settings.createConnection("jdbc:sqlite:" + path);
+        try {
+            waitForBusy(connection);
+            return connection;
+        } catch (SQLException failure) {
+            try { connection.close(); } catch (SQLException closeFailure) { failure.addSuppressed(closeFailure); }
+            throw failure;
+        }
     }
 
     private void initialize(StoreId store) throws SQLException {
@@ -192,21 +199,29 @@ public final class OperationalStore implements AutoCloseable {
 
     @FunctionalInterface interface ConnectionOpener { Connection open() throws SQLException; }
 
-    static Connection openWriter(ConnectionOpener opener) throws SQLException {
-        return openWriter(opener, StorageAdmission.waitMillis(1000));
+    static void waitForBusy(Connection connection) throws SQLException {
+        BusyHandler.setHandler(connection, new BusyHandler() {
+            @Override protected int callback(int previousCalls) {
+                try {
+                    Thread.sleep(50);
+                    return 1;
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return 0;
+                }
+            }
+        });
     }
 
-    static Connection openWriter(ConnectionOpener opener, int waitMillis) throws SQLException {
-        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(waitMillis);
+    static Connection openWriter(ConnectionOpener opener) throws SQLException {
         for (;;) {
             try {
                 return opener.open();
             } catch (SQLiteException busy) {
-                long remaining = deadline - System.nanoTime();
-                if (remaining <= 0 || (busy.getResultCode().code & 0xff) != SQLiteErrorCode.SQLITE_BUSY.code)
+                if ((busy.getResultCode().code & 0xff) != SQLiteErrorCode.SQLITE_BUSY.code)
                     throw busy;
                 try {
-                    java.util.concurrent.TimeUnit.NANOSECONDS.sleep(Math.min(50_000_000L, remaining));
+                    Thread.sleep(50);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     var failure = new SQLException("Operational SQLite connection retry interrupted", interrupted);

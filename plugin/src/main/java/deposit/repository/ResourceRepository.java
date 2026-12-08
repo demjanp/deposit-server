@@ -211,7 +211,7 @@ public final class ResourceRepository {
             var files=new ArrayList<ResourceStorage.ImportFile>(sources.size());
             long bytes=0;
             for(var source:sources){
-                String id=nextIdentity(),stored=ResourceFiles.filename(source.filename(),source.checksum());
+                String id=nextIdentity(),stored=ResourceFiles.payloadFilename(source.checksum());
                 var content=new ResourceStorage.Content(id,stored,source.bytes(),source.checksum());
                 files.add(new ResourceStorage.ImportFile(content,source.path()));
                 bytes=Math.addExact(bytes,source.bytes());

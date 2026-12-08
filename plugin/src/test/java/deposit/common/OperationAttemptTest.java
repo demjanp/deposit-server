@@ -435,8 +435,12 @@ class OperationAttemptTest {
         Actor actor=actor();
         tracked(actor,actor.namespace,"deposit.create.class",
             List.of("QueryFixture",Map.of("descriptors",List.of(Map.of("name","Score","type","Integer")))));
-        for(long score:List.of(7L,2L,9L))tracked(actor,actor.namespace,"deposit.create.object",
+        var root=tracked(actor,actor.namespace,"deposit.create.object",
+            List.of("QueryFixture",Map.of("descriptors",Map.of("Score",7L))));
+        for(long score:List.of(2L,9L))tracked(actor,actor.namespace,"deposit.create.object",
             List.of("QueryFixture",Map.of("descriptors",Map.of("Score",score))));
+        var export=tracked(actor,actor.namespace,"deposit.get.data",List.of(List.of(root.get("id")),Map.of()));
+        assertEquals(16L,ValueCodec.map(export.get("manifest")).get("maxHops"));
         String query="SELECT QueryFixture.Score AS score ORDER BY score DESC";
         String page="CYPHER 25 CALL deposit.get.queryPage($query, {}, $options, $token) YIELD data RETURN data";
         var params=Json.map("query",query,"options",Map.of("pageSize",2L),"token",actor.token);

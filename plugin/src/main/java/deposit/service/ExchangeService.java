@@ -24,13 +24,13 @@ public final class ExchangeService extends BaseService {
         if(!(rawOptions instanceof Map<?,?>))throw ExceptionHandler.fail("VALIDATION_FAILED","Export options must be a map");
         var options=ValueCodec.map(rawOptions);
         fields(options,"maxHops","rootClassBoundary","includeHistory");
-        long hops=integer(options.getOrDefault("maxHops",3L));
+        long hops=integer(options.getOrDefault("maxHops",DEFAULT_MAX_HOPS));
         Object boundary=options.getOrDefault("rootClassBoundary",true);
         if(hops<0||!(boundary instanceof Boolean)
                 ||options.containsKey("includeHistory")&&!(options.get("includeHistory") instanceof Boolean))
             throw ExceptionHandler.fail("VALIDATION_FAILED","Invalid export options");
         if(value==null) {
-            if(hops!=3||!Boolean.TRUE.equals(boundary))
+            if(hops!=DEFAULT_MAX_HOPS||!Boolean.TRUE.equals(boundary))
                 throw ExceptionHandler.fail("VALIDATION_FAILED","Whole-Namespace export does not accept subgraph traversal options");
             return;
         }
@@ -57,7 +57,7 @@ public final class ExchangeService extends BaseService {
             var rootSet=new TreeSet<String>();
             if(rawRoots instanceof List<?> roots)for(Object root:roots)rootSet.add(RequestContext.uuid(root));
             var roots=List.copyOf(rootSet);
-            long hops=integer(options.getOrDefault("maxHops",3L));
+            long hops=integer(options.getOrDefault("maxHops",DEFAULT_MAX_HOPS));
             boolean rootBoundary=(boolean)options.getOrDefault("rootClassBoundary",true);
             scoped("viewer");
             boolean history=whole&&(canonical||!Boolean.FALSE.equals(options.get("includeHistory")))

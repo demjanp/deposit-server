@@ -14,7 +14,7 @@ public final class ResourceTransferRepository {
     public Map<String,Object> begin(Map<String,Object> request)throws IOException {
         fields(request,"filename","bytes","sha256","mediaType");String filename=StrictValues.string(request.get("filename")),checksum=ResourceFiles.hash(request.get("sha256")),mediaType=StrictValues.string(request.get("mediaType"));
         long bytes=validateUploadBytes(StrictValues.integer(request.get("bytes")));
-        String upload=UUID.randomUUID().toString(),id=UUID.randomUUID().toString(),stored=ResourceFiles.filename(filename,checksum),staging="staging/"+c.namespaceId+"/"+upload+".part";
+        String upload=UUID.randomUUID().toString(),id=UUID.randomUUID().toString(),stored=ResourceFiles.payloadFilename(checksum),staging="staging/"+c.namespaceId+"/"+upload+".part";
         StorageAdmission.Reservation reservation=admission("upload",upload,"resource-upload",Map.of(resources.files.root.resolve(staging),bytes,transactionVolume(),64L*1024),Json.map("resourceId",id,"stagingPath",staging));
         resources.lock(id);
         var transfer=new Transfer(upload,id,c.namespaceId,c.actorId,filename,stored,mediaType,bytes,checksum,

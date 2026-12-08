@@ -57,6 +57,23 @@ class GeoPackageAdapterTest {
             assertEquals("not-a-number",ValueCodec.map(third.get("values")).get("amount"));assertNull(rows.next());
         }
     }
+    @Test void geoPackageLoadReportsEveryConversionError() throws Exception {
+        Path source = temp.resolve("invalid-values.gpkg");
+        featureFixture(source, false, false, false);
+        try (var db = DriverManager.getConnection("jdbc:sqlite:" + source); var sql = db.createStatement()) {
+            sql.execute("INSERT INTO gpkg_contents(table_name,data_type,last_change) VALUES('attributes','attributes','2026-01-01T00:00:00.000Z')");
+            sql.execute("CREATE TABLE attributes(fid INTEGER PRIMARY KEY, amount TEXT)");
+            sql.execute("""
+                WITH RECURSIVE rows(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM rows WHERE id<1001)
+                INSERT INTO attributes SELECT id, 'invalid' FROM rows
+                """);
+        }
+        var result = GeoPackageAdapter.load(source, temp.resolve("staged.json"),
+            Map.of("layer", "attributes"), Map.of("amount", "Integer"), Map.of(), ".", () -> {});
+        assertEquals(1001, ((List<?>)result.get("diagnostics")).size());
+        assertEquals(false, result.get("diagnosticsTruncated"));
+    }
+
     @Test void outputSeparatesMixedUnknownAndNullGeometryCrsAndPreservesFieldIdentity()throws Exception {
         Path root=Files.createTempDirectory("deposit-gpkg-split-");try{
             List<Map<String,Object>> columns=List.of(Json.map("name","first","type","DGeometry"),Json.map("name","second","type","DGeometry"));Object xy=geometry("POINT (1 2)",4326L,null,2),projected=geometry("POINT (3 4)",32633L,null,2),z=geometry("POINT Z (5 6 7)",-1L,5703L,3);
