@@ -487,6 +487,42 @@ class OperationAttemptTest {
         }
     }
 
+    @Test void implicitQueryPagesResumeInsideAnObjectsBindings() {
+        Actor actor=actor();
+        for(String name:List.of("Entry","Tag"))tracked(actor,actor.namespace,"deposit.create.class",
+            List.of(name,Map.of("descriptors",List.of(Map.of("name","Name","type","String")))));
+        Object linked=tracked(actor,actor.namespace,"deposit.create.object",
+            List.of("Entry",Map.of("descriptors",Map.of("Name","linked")))).get("id");
+        tracked(actor,actor.namespace,"deposit.create.object",
+            List.of("Entry",Map.of("descriptors",Map.of("Name","unlinked"))));
+        for(String name:List.of("one","two","three")) {
+            Object tag=tracked(actor,actor.namespace,"deposit.create.object",
+                List.of("Tag",Map.of("descriptors",Map.of("Name",name)))).get("id");
+            tracked(actor,actor.namespace,"deposit.create.relationship",List.of(linked,tag,"tagged",Map.of()));
+        }
+        String page="CYPHER 25 CALL deposit.get.queryPage($query, {}, $options, $token) YIELD data RETURN data";
+        for(String query:List.of("SELECT Entry.Name, Tag.Name",
+                "SELECT Entry.Name, Tag.Name WHERE Tag.Name <> 'two' OR Tag.Name IS MISSING")) {
+            var params=Json.map("query",query,"options",Map.of("pageSize",10L),"token",actor.token);
+            var complete=ValueCodec.map(cypher(actor.control,page,params).get("data"));
+            var expected=(List<?>)complete.get("rows");
+            assertEquals(query.contains("WHERE")?3:4,expected.size());
+            assertNull(complete.get("nextCursor"));
+            var actual=new ArrayList<>();
+            var options=Json.map("pageSize",1L);
+            for(int i=0;i<expected.size();i++) {
+                params.put("options",options);
+                var part=ValueCodec.map(cypher(actor.control,page,params).get("data"));
+                actual.addAll((List<?>)part.get("rows"));
+                Object cursor=part.get("nextCursor");
+                if(i==expected.size()-1)assertNull(cursor);
+                else assertInstanceOf(String.class,cursor);
+                options.put("cursor",cursor);
+            }
+            assertEquals(expected,actual);
+        }
+    }
+
     @Test void patternSearchReusesTypedProbesAndKeepsNativeBindings() {
         Actor actor=actor();
         tracked(actor,actor.namespace,"deposit.create.class",List.of("PatternFixture",

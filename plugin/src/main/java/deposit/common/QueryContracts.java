@@ -11,12 +11,14 @@ public final class QueryContracts {
     public record Field(String binding, String name, String type, String variable) {}
     public record Cell(String type, Object value, boolean present) {}
     public record ImplicitRoute(String binding, List<List<String>> layers) {}
+    public record RootScan(String classId, String firstId) {}
 
     /** Immutable repository input. Binding iteration order determines returned Object columns. */
     public record ExecutionPlan(String cypher, Map<String,Object> parameters,
-                                Map<String,String> bindings, List<Field> fields, List<ImplicitRoute> implicitRoutes) {
+                                Map<String,String> bindings, List<Field> fields, List<ImplicitRoute> implicitRoutes,
+                                RootScan rootScan) {
         public ExecutionPlan(String cypher,Map<String,Object> parameters,Map<String,String> bindings,List<Field> fields) {
-            this(cypher,parameters,bindings,fields,List.of());
+            this(cypher,parameters,bindings,fields,List.of(),null);
         }
         public ExecutionPlan {
             parameters = Collections.unmodifiableMap(new LinkedHashMap<>(parameters));

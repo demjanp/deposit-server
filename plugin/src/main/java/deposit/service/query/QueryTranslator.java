@@ -5,6 +5,7 @@ import deposit.common.QueryContracts.ClassInfo;
 import deposit.common.QueryContracts.ExecutionPlan;
 import deposit.common.QueryContracts.Field;
 import deposit.common.QueryContracts.ImplicitRoute;
+import deposit.common.QueryContracts.RootScan;
 import java.util.*;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -21,8 +22,28 @@ public final class QueryTranslator {
         public final Map<Predicate,Field> predicates=new IdentityHashMap<>();public final Map<Predicate,Object> values=new IdentityHashMap<>();
         public final Map<Relation,String> relations=new IdentityHashMap<>();public final List<Integer> order=new ArrayList<>();
         private List<ImplicitRoute> implicitRoutes=List.of();
+        private int rootRangePosition;
+        private String scanClassId;
         public boolean aggregate,collect;public List<Map<String,Object>> columns(){return projections.stream().map(p->Json.map("name",p.name,"type",p.type)).toList();}
-        public ExecutionPlan executionPlan(){return new ExecutionPlan(cypher,parameters,bindings,fields,implicitRoutes);}
+        public ExecutionPlan executionPlan(){return executionPlan(null);}
+        public boolean canResumeByBinding() {
+            return !implicitRoutes.isEmpty()&&!aggregate&&!collect&&!parsed.distinct()&&order.isEmpty();
+        }
+        public List<String> deferredGeometryColumns() {
+            if(aggregate||collect||parsed.distinct()||predicates.values().stream().anyMatch(f->f.type().equals("DGeometry")))
+                return List.of();
+            return projections.stream().filter(p->p.type().equals("DGeometry")).map(Projection::name).toList();
+        }
+        public ExecutionPlan executionPlan(String resumeRoot) {
+            if(scanClassId!=null||resumeRoot==null) {
+                var scan=scanClassId==null?null:new RootScan(scanClassId,resumeRoot);
+                return new ExecutionPlan(cypher,parameters,bindings,fields,implicitRoutes,scan);
+            }
+            var bound=new LinkedHashMap<>(parameters);
+            bound.put("resumeRoot",resumeRoot);
+            String resumed=cypher.substring(0,rootRangePosition)+" WHERE o0.id >= $resumeRoot"+cypher.substring(rootRangePosition);
+            return new ExecutionPlan(resumed,bound,bindings,fields,implicitRoutes,null);
+        }
         QueryPlan(ParsedQuery p){parsed=p;}
     }
     private final QueryPlan plan;private final Function<String,ClassInfo> schema;private final Runnable check;
@@ -68,7 +89,9 @@ public final class QueryTranslator {
         var filters=new LinkedHashMap<Field,Object>();
         collectRequiredEqualities(plan.parsed.where(),filters);
         if(!routes.isEmpty())filters.keySet().removeIf(field->!field.binding().equals(first));
+        if(!routes.isEmpty()&&filters.isEmpty())plan.scanClassId=clazz(plan.bindings.get(first)).id();
         filters.forEach((field,value)->appendDescriptor(sql,variables.get(field.binding()),field,value));
+        plan.rootRangePosition=sql.length();
         if(routes.isEmpty()&&relations.isEmpty()&&variables.size()>1) {
             var auto=new ArrayList<String>();for(String b:variables.keySet())if(!b.equals(first))auto.add(relation(new Relation(first,b,null,1,maxHops,0),variables));
             sql.append(" WHERE ").append(String.join(" AND ",auto));

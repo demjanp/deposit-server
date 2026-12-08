@@ -15,6 +15,8 @@ import org.neo4j.graphdb.Node;
 /** Authenticated, revision-bound query lifetime; repository owns the graph cursor. */
 public final class GetQueryService extends BaseService {
     private static final long PREVIOUS_DEFAULT_MAX_HOPS=3L;
+    private static final ForkJoinPool GEOMETRY_WORKERS =
+        new ForkJoinPool(Math.min(Runtime.getRuntime().availableProcessors(),8));
     private static final ScheduledThreadPoolExecutor DEADLINES;
     static {DEADLINES=new ScheduledThreadPoolExecutor(1,r->{Thread t=new Thread(r,"deposit-query-deadlines");t.setDaemon(true);return t;});DEADLINES.setRemoveOnCancelPolicy(true);}
     private long started, timeoutNanos;
@@ -63,8 +65,12 @@ public final class GetQueryService extends BaseService {
         if(timer!=null)timer.cancel(false);
     }
 
-    private Stream<Row> execute(long offset) {
-        return new QueryExecution(plan,this::checkLive).execute(repository.execute(plan.executionPlan(),this::checkLive),offset);
+    private Stream<Row> execute(long offset,List<?> after,boolean deferGeometry) {
+        String root=after==null?null:(String)after.getFirst();
+        var bindings=repository.execute(plan.executionPlan(root),this::checkLive,deferGeometry);
+        // The root range retains the boundary root so a page can end inside its combinations.
+        if(after!=null)bindings=bindings.dropWhile(binding->!binding.ids().equals(after)).skip(1);
+        return new QueryExecution(plan,this::checkLive).execute(bindings,after==null?offset:0);
     }
     private Map<String,Object> values(Row row,boolean portable) {
         var data=new LinkedHashMap<String,Object>();
@@ -83,12 +89,48 @@ public final class GetQueryService extends BaseService {
         }
         return presence;
     }
+
+    private void normalizeGeometries(List<Map<String,Object>> values,List<String> columns) {
+        if(values.isEmpty())return;
+        if(values.size()<16||GEOMETRY_WORKERS.getParallelism()==1) {
+            for(var row:values) {
+                checkLive();
+                for(String column:columns)row.computeIfPresent(column,(key,value)->GeometryCodec.normalize(value));
+            }
+            return;
+        }
+        // Workers receive detached values only. The caller retains the transaction and deadline.
+        var cancelled=new AtomicBoolean();
+        var task=GEOMETRY_WORKERS.submit(()->values.parallelStream().forEach(row->{
+            for(String column:columns) {
+                if(cancelled.get())return;
+                row.computeIfPresent(column,(key,value)->GeometryCodec.normalize(value));
+            }
+        }));
+        try {
+            while(true) {
+                checkLive();
+                try {task.get(25,TimeUnit.MILLISECONDS);return;}
+                catch(TimeoutException pending) { /* Check the query again while workers finish. */ }
+            }
+        } catch(InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            c.fail("LIMIT_EXCEEDED","Query interrupted");
+        } catch(ExecutionException failure) {
+            if(failure.getCause() instanceof RuntimeException runtime)throw runtime;
+            if(failure.getCause() instanceof Error error)throw error;
+            throw new IllegalStateException(failure.getCause());
+        } finally {
+            cancelled.set(true);
+            task.cancel(false);
+        }
+    }
     public Stream<QueryRowResult> getQuery(Map<String,Object> request){return getQuery(request,null);}
     Stream<QueryRowResult> getQuery(Map<String,Object> request,Long pinnedRevision) {
         startRead(request,false,pinnedRevision);
         prepare(request);
         try {
-            var source=execute(0);
+            var source=execute(0,null,false);
             var iterator=source.iterator();
             return StreamSupport.stream(new Spliterators.AbstractSpliterator<QueryRowResult>(Long.MAX_VALUE,Spliterator.ORDERED){
                 @Override public boolean tryAdvance(Consumer<? super QueryRowResult> consumer) {
@@ -132,6 +174,7 @@ public final class GetQueryService extends BaseService {
         logical.remove("pageSize");
         logical.remove("cursor");
         long offset=0;
+        List<?> after=null;
         if(request.containsKey("cursor")) {
             var cursor=CursorCodec.decode(c,string(request.get("cursor")));
             if(!c.namespaceId.equals(cursor.get("scope")))c.fail("SCOPE_MISMATCH","Cursor belongs to another Namespace");
@@ -148,23 +191,36 @@ public final class GetQueryService extends BaseService {
             }
             offset=((Number)cursor.get("offset")).longValue();
             if(offset<0)c.fail("VALIDATION_FAILED","Invalid cursor offset");
+            if(cursor.get("after") instanceof List<?> ids)after=ids;
         }
         String hash=Json.hash(Json.write(logical));
         prepare(logical);
         try {
+            if(!plan.canResumeByBinding())after=null;
+            var geometryColumns=plan.deferredGeometryColumns();
             var rows=new ArrayList<Map<String,Object>>();
+            var geometryRows=new ArrayList<Map<String,Object>>();
+            List<String> lastBinding=null;
             boolean more;
-            try(var stream=execute(offset)) {
+            try(var stream=execute(offset,after,!geometryColumns.isEmpty())) {
                 var iterator=stream.iterator();
                 while(rows.size()<size&&iterator.hasNext()) {
                     var row=iterator.next();
-                    rows.add(Json.map("values",values(row,true),"presence",presence(row)));
+                    var values=values(row,true);
+                    rows.add(Json.map("values",values,"presence",presence(row)));
+                    if(!geometryColumns.isEmpty())geometryRows.add(values);
+                    lastBinding=row.ids();
                 }
                 more=iterator.hasNext();
             }
+            normalizeGeometries(geometryRows,geometryColumns);
             var meta=c.meta();
-            if(more)meta.put("nextCursor",CursorCodec.encode(c,Json.map("scope",c.namespaceId,"actor",c.actorId,"hash",hash,
-                "revision",c.revision,"offset",offset+rows.size())));
+            if(more) {
+                var cursor=Json.map("scope",c.namespaceId,"actor",c.actorId,"hash",hash,
+                    "revision",c.revision,"offset",offset+rows.size());
+                if(plan.canResumeByBinding())cursor.put("after",lastBinding);
+                meta.put("nextCursor",CursorCodec.encode(c,cursor));
+            }
             var data=Json.map("columns",plan.columns(),"rows",rows);
             checkQueryRevision();
             return new DataRow(data,meta);

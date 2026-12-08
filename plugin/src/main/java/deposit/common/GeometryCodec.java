@@ -15,18 +15,28 @@ public final class GeometryCodec {
     public static Map<String,Object> normalize(Object value) {
         var m=ValueCodec.map(value);
         if(!Set.of("wkt","srid","verticalSrid","axisOrder","dimensions").containsAll(m.keySet()))invalid();
-        var result=fromWkt(m.get("wkt"),m.get("srid"),m.get("verticalSrid"));
-        if(!Objects.equals(result.get("axisOrder"),m.get("axisOrder"))||!(m.get("dimensions") instanceof Number n)||n.doubleValue()!=((Number)result.get("dimensions")).doubleValue())invalid();
-        result.remove("geometryType");result.remove("coordinates");return result;
+        try {
+            var parsed=parse(m.get("wkt"));
+            int dimensions=parsed.dimensions();
+            if(!Objects.equals(dimensions==3?"xyz":"xy",m.get("axisOrder"))
+                    ||!(m.get("dimensions") instanceof Number n)||n.doubleValue()!=dimensions)invalid();
+            return metadata(parsed,m.get("srid"),m.get("verticalSrid"));
+        } catch(ExceptionHandler.DepositException e) {throw e;} catch(Exception e) {throw ExceptionHandler.fail("VALIDATION_FAILED","Invalid geometry");}
     }
     public static Map<String,Object> fromWkt(Object input,Object srid,Object vertical) {
         try {
             var parsed=parse(input);
-            int dimensions=parsed.dimensions();
-            Geometry g=parsed.geometry();
-            WKTWriter writer=new WKTWriter(dimensions);
-            return Json.map("geometryType",g.getGeometryType(),"coordinates",coordinates(g,dimensions),"wkt",writer.write(g),"srid",srid(srid),"verticalSrid",srid(vertical),"axisOrder",dimensions==3?"xyz":"xy","dimensions",(long)dimensions);
+            var result=metadata(parsed,srid,vertical);
+            result.put("geometryType",parsed.geometry().getGeometryType());
+            result.put("coordinates",coordinates(parsed.geometry(),parsed.dimensions()));
+            return result;
         } catch(ExceptionHandler.DepositException e) {throw e;} catch(Exception e) {throw ExceptionHandler.fail("VALIDATION_FAILED","Invalid geometry");}
+    }
+
+    private static Map<String,Object> metadata(Parsed parsed,Object srid,Object vertical) {
+        int dimensions=parsed.dimensions();
+        return Json.map("wkt",new WKTWriter(dimensions).write(parsed.geometry()),"srid",srid(srid),
+            "verticalSrid",srid(vertical),"axisOrder",dimensions==3?"xyz":"xy","dimensions",(long)dimensions);
     }
 
     /** Validate portable descriptor metadata and return the parsed geometry type. */
