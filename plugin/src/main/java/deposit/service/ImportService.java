@@ -127,6 +127,8 @@ public final class ImportService extends ActionService {
     private <T> T withImportPackage(AuthorizedPackage input,java.util.function.Function<ExchangePackageCodec.PackageData,T> action) {
         try(var budget=new ExchangeBudget(c,"import-package-read")) {
             if(Files.size(input.path())!=input.identity().bytes())throw new IOException("Staged Exchange length differs");
+            if(input.cloneUpload())
+                return ExchangePackageCodec.withCloneUpload(input.path(),input.identity(),budget,c.state.kernel::assertOpen,action);
             return ExchangePackageCodec.withImportPackage(input.path(),budget,c.state.kernel::assertOpen,action);
         } catch(IOException failure) {
             throw ExceptionHandler.fail("VALIDATION_FAILED","Unable to read or validate the import package");
@@ -230,6 +232,12 @@ public final class ImportService extends ActionService {
         catch(IOException failure){throw new UncheckedIOException(failure);}
     }
 
+    static void recordCloneTiming(RequestContext context,String phase,long started) {
+        if(Boolean.getBoolean("deposit.clone.timing"))
+            System.out.printf(Locale.ROOT,"Deposit clone operation=%s phase=%s elapsedMs=%.3f%n",
+                context.operationId,phase,(System.nanoTime()-started)/1_000_000.0);
+    }
+
     private Map<String,Object> cloneNamespace(Map<String,Object> request){
         fields(request,"source");var source=new LinkedHashMap<>(ValueCodec.map(request.get("source")));
         Object suppliedName=source.remove("name");
@@ -238,13 +246,16 @@ public final class ImportService extends ActionService {
         return action("deposit.import.cloneNamespace",request,true,"viewer",()->{
             AuthorizedPackage input=exchangeInput(id,string(source.get("grant")),"server");
             Path path=input.path();
+            long reading=System.nanoTime();
             return withImportPackage(input,pkg->{
+                recordCloneTiming(c,"package-read",reading);
                 Map<String,Object> manifest=pkg.manifest();if(!"namespace".equals(manifest.get("scope")))c.fail("VALIDATION_FAILED","Namespace cloning requires a full-Namespace package");
                 String name=suppliedName!=null?BaseService.name(suppliedName):manifest.get("name") instanceof String legacyName?legacyName:(String)manifest.get("sourceNamespaceId");
                 String historyMode=pkg.history()!=null?"persistent":manifest.get("historyMode") instanceof String legacyMode?legacyMode:"disabled";
                 if(repo.find("Namespace","name",name)!=null)c.fail("DUPLICATE","Namespace name already exists");
                 Node ns=repo.create("Namespace",null,c.actorId,Json.map("name",name,"description",manifest.get("description"),"historyMode",historyMode,"sequence",0L));String nsId=CoreRepository.id(ns);repo.setRole(c.actorId,nsId,"owner");
                 Map<String,Object> result=new ImportSnapshotMaterializer(c,repo,resources).materialize(pkg,path,nsId,Map.of(),Map.of(),input.content());
+                long historyStarted=System.nanoTime();
                 if(pkg.history()!=null){
                     @SuppressWarnings("unchecked") Map<String,String> resourceMap=(Map<String,String>)result.get("resourceMapping");
                     Map<String,Object> identityMappings=ValueCodec.map(result.get("identityMappings"));
@@ -252,6 +263,7 @@ public final class ImportService extends ActionService {
                     ns.setProperty("sequence",((Number)manifest.get("exportedRevision")).longValue());
                 }
                 else if("transient".equals(historyMode))new HistoryRepository(c.tx,repo).baseline(nsId,c.actorId,0,c.server.runId,c.timestamp);
+                recordCloneTiming(c,"history",historyStarted);
                 result.put("namespaceId",nsId);result.put("name",name);
                 // Public identity maps paged by entity kind; scalar metadata
                 // remains one receipt-owned mapping rather than mixed kinds.
@@ -272,7 +284,13 @@ public final class ImportService extends ActionService {
                     };}
                 };
                 result.put("identityMappings",lazyIdentity);
-                Map<String,Object> saved=importResults.saveClone(c.operationId,nsId,repo.sequence(nsId),result);c.server.storagePoint("clone-after-result-save");return new Change(new Outcome(null,null,saved),true);
+                long receiptStarted=System.nanoTime();
+                Map<String,Object> saved=importResults.saveClone(c.operationId,nsId,repo.sequence(nsId),result);
+                recordCloneTiming(c,"receipt",receiptStarted);
+                c.server.storagePoint("clone-after-result-save");
+                long settling=System.nanoTime();
+                if(Boolean.getBoolean("deposit.clone.timing"))c.state.afterCommit.add(()->recordCloneTiming(c,"settlement-and-commit",settling));
+                return new Change(new Outcome(null,null,saved),true);
             });
         }).data();
     }
@@ -341,11 +359,12 @@ public final class ImportService extends ActionService {
         var stage=packages.input(id,grant,scope,true,true);
         if(packages.sourceExport(stage))c.resultSourcePackage=id;
         // The attempt's final source check uses this pinned stage and the registered grant.
-        try {return new AuthorizedPackage(packages.archive(stage),packages.content(stage),new ExchangePackageCodec.ArchiveIdentity(stage.bytes(),stage.sha256()));}
+        try {return new AuthorizedPackage(packages.archive(stage),packages.content(stage),new ExchangePackageCodec.ArchiveIdentity(stage.bytes(),stage.sha256()),
+            ExchangePackages.cloneUpload(stage,stage.grantKind()));}
         catch(IOException failure){throw new UncheckedIOException(failure);}
     }
 
-    private record AuthorizedPackage(Path path,Path content,ExchangePackageCodec.ArchiveIdentity identity){}
+    private record AuthorizedPackage(Path path,Path content,ExchangePackageCodec.ArchiveIdentity identity,boolean cloneUpload){}
     private <T> T withValidatedPackage(Path path,java.util.function.Function<ExchangePackageCodec.PackageData,T> action) {
         try {
             return ExchangePackageCodec.withValidatedPackage(path,c.state.kernel::assertOpen,action);

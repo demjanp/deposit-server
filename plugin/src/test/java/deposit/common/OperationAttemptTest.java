@@ -2375,6 +2375,50 @@ class OperationAttemptTest {
             ()->begin(actor,id,actor.namespace,"deposit.get.data",List.of(List.of(),Map.of())));
     }
 
+    @Test void cloneBulkSpatialPreservesWktAndRollsBackIndex() {
+        Actor actor=actor();
+        var expected=new HashSet<String>();
+        for(int i=0;i<75;i++)expected.add(i==0?"POINT Z (0.000 2 17)":"POINT ("+i+".000 2)");
+        String rolledBack=UUID.randomUUID().toString(), target=UUID.randomUUID().toString();
+        writeGeometryBatch(actor,rolledBack,expected,false);
+        writeGeometryBatch(actor,target,expected,true);
+        try(var tx=database.beginTx()){
+            var internal=(org.neo4j.kernel.impl.coreapi.InternalTransaction)tx;
+            var spatial=new org.neo4j.gis.spatial.SpatialDatabaseService(
+                new org.neo4j.gis.spatial.index.IndexManager(server.database(),internal.securityContext()));
+            assertNull(spatial.getLayer(tx,GeometryRepository.layerName(rolledBack,null),true));
+            var layer=spatial.getLayer(tx,GeometryRepository.layerName(target,null),true);
+            assertEquals(75,layer.getIndex().count(tx));
+            var actual=new HashSet<String>();
+            for(var node:layer.getIndex().getAllIndexedNodes(tx)){
+                String wkt=(String)node.getProperty("wkt");
+                assertTrue(actual.add(wkt));
+                assertEquals(wkt.contains(" Z ")?3L:2L,node.getProperty("dimensions"));
+            }
+            assertEquals(expected,actual);
+            var query=new org.neo4j.gis.spatial.filter.SearchIntersectWindow(layer,
+                new org.locationtech.jts.geom.Envelope(-0.5,0.5,1.5,2.5));
+            var matches=layer.getIndex().search(tx,query).iterator();
+            assertEquals("POINT Z (0.000 2 17)",matches.next().getGeomNode().getProperty("wkt"));
+            assertFalse(matches.hasNext());
+        }
+    }
+
+    private void writeGeometryBatch(Actor actor,String namespace,Set<String> wkts,boolean commit) {
+        try(var tx=database.beginTx()){
+            var core=new CoreRepository(tx,ZonedDateTime.now());
+            core.beginCloneGeometryBatch(namespace);
+            for(String wkt:wkts){
+                var descriptor=core.create("Descriptor",namespace,actor.id,Map.of("name","Shape"));
+                boolean xyz=wkt.contains(" Z ");
+                core.writeImportedValue(descriptor,"DGeometry",Json.map(
+                    "wkt",wkt,"axisOrder",xyz?"xyz":"xy","dimensions",xyz?3L:2L),actor.id,null);
+            }
+            core.finishCloneGeometryBatch();
+            if(commit)tx.commit();
+        }
+    }
+
     @Test void exchangeOpaqueZipRetainsHistoricalNamespaceForServerScopedClone() throws Exception {
         Actor actor=actor();
         var historyNamespace=tracked(actor,"server","deposit.create.namespace",
@@ -2403,7 +2447,17 @@ class OperationAttemptTest {
         Actor clone=renew(new Actor(actor.id,null,null,addConnection(),addConnection()));
         String upload=beginExchange(clone,"server","zip",Map.of());
         exchangeChunk(clone,"server",upload,"package",0,packageBytes);
-        var received=tracked(clone,"server","deposit.exchange.finishUpload",List.of(upload));
+        var flushed=new java.util.concurrent.atomic.AtomicBoolean();
+        Map<String,Object> received;
+        server.storageObserverForTesting(point->{
+            if(point.equals("exchange-archive-flushed")){
+                assertEquals("uploading",server.storage.exchange.stage(upload).state());
+                flushed.set(true);
+            }
+        });
+        try {received=tracked(clone,"server","deposit.exchange.finishUpload",List.of(upload));}
+        finally {server.storageObserverForTesting(ignored->{});}
+        assertTrue(flushed.get());
         assertEquals(reference.get("bytes"),received.get("bytes"));
         var outcome=tracked(clone,"server","deposit.import.cloneNamespace",List.of(packageSource(received)));
         String target=(String)outcome.get("namespaceId");

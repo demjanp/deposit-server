@@ -13,6 +13,39 @@ import deposit.service.PatternService;
 class ExchangePackageCodecTest {
     @TempDir Path temp;
 
+    @Test void cloneIntakeSkipsResourceDigestAndPackageSemantics() throws Exception {
+        String stored="unique stored resource marker";
+        byte[] content=stored.getBytes(StandardCharsets.US_ASCII);
+        String digest=ResourceFiles.checksum(content);
+        Path payload=Files.write(temp.resolve("payload"),content);
+        Path original=temp.resolve("original.zip");
+        Path archive=temp.resolve("mismatch.zip");
+        var graph=graph();
+        graph.put("extra",List.of());
+        ExchangePackageCodec.write(original,manifest(),graph,null,Map.of(digest,payload));
+        byte[] badCrc=Files.readAllBytes(original);
+        int position=new String(badCrc,StandardCharsets.ISO_8859_1).indexOf(stored);
+        assertTrue(position>=0);
+        badCrc[position]^=1;
+        Path damaged=Files.write(temp.resolve("bad-crc.zip"),badCrc);
+        var rejected=assertThrows(java.io.IOException.class,()->ExchangePackageCodec.receive(
+            damaged,temp.resolve("bad-crc"),null,()->{},false));
+        assertTrue(rejected.getMessage().contains("CRC"),rejected.getMessage());
+
+        rewriteCorruptResource(original,archive,"resources/"+digest);
+        assertThrows(java.io.IOException.class,()->ExchangePackageCodec.receive(archive,temp.resolve("strict"),null,()->{}));
+
+        Path staged=temp.resolve("clone");
+        assertEquals(2L,ExchangePackageCodec.receive(archive,staged,null,()->{},false));
+        assertEquals(content.length,Files.size(staged.resolve(digest)));
+        assertNotEquals(digest,ResourceFiles.checksum(staged.resolve(digest)));
+        var identity=new ExchangePackageCodec.ArchiveIdentity(Files.size(archive),null);
+        assertThrows(java.io.IOException.class,()->ExchangePackageCodec.withImportPackage(archive,null,()->{},p->null));
+        assertEquals(Boolean.TRUE,ExchangePackageCodec.withCloneUpload(archive,identity,null,()->{},p->p.graph().containsKey("extra")));
+        assertThrows(java.io.IOException.class,()->ExchangePackageCodec.withCloneUpload(archive,
+            new ExchangePackageCodec.ArchiveIdentity(identity.bytes()+1,null),null,()->{},p->null));
+    }
+
     @Test void workspaceSmallRecordsAvoidDiskFieldProbesWithoutLosingDuplicateChecks() throws Exception {
         var json=new StringBuilder("{\"rows\":[");
         for(int i=0;i<5000;i++){

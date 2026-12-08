@@ -99,6 +99,8 @@ private Map<String,Object> materialize(ExchangePackageCodec.PackageData pkg,Path
         descriptors=mappings.orderedMap(heapMappings),memberships=mappings.orderedMap(heapMappings),relationships=mappings.orderedMap(heapMappings),
         classRelationships=mappings.orderedMap(heapMappings),patterns=mappings.orderedMap(heapMappings),userTools=mappings.orderedMap(heapMappings),
         mapping=mappings.orderedMap(heapMappings);
+    boolean clone=selection==ResourceSelection.ALL_PACKAGE_RECORDS;
+    long graphStarted=System.nanoTime();
     long createdObjects=0;
     Map<String,Node> objectNodes=sourceObjects.size()<=CACHED_OBJECTS_LIMIT?new HashMap<>():null;
     var classNodes=new HashMap<String,Node>();
@@ -113,6 +115,8 @@ private Map<String,Object> materialize(ExchangePackageCodec.PackageData pkg,Path
         if(classNodes.size()<CACHED_SCHEMA_LIMIT)classNodes.put(sourceId,target);
         String targetId=CoreRepository.id(target);classes.store(sourceId,targetId);mapping.store(sourceId,targetId);
     }
+    if(clone)ImportService.recordCloneTiming(c,"graph-schema",graphStarted);
+    long resourceStarted=System.nanoTime();
     try {
         if(content!=null)publishStagedResources(graph,currentResourceIds,content,imported,resourcesMap,mapping,overlapPublication);
         else if(!currentResourceIds.isEmpty())try(var zip=new ZipFile(archive.toFile())) {
@@ -136,6 +140,8 @@ private Map<String,Object> materialize(ExchangePackageCodec.PackageData pkg,Path
         if(overlapPublication)imported.startPublication();
         else imported.finishPublication();
     } catch(IOException failure){throw ExceptionHandler.fail("RESOURCE_CORRUPT","Unable to materialize package resource");}
+    if(clone)ImportService.recordCloneTiming(c,"resource-preparation",resourceStarted);
+    graphStarted=System.nanoTime();
     for(Object raw:sourceObjects) {
         var source=ValueCodec.map(raw);
         String sourceId=(String)source.get("id");
@@ -164,6 +170,7 @@ private Map<String,Object> materialize(ExchangePackageCodec.PackageData pkg,Path
         if(object==null)c.fail("VALIDATION_FAILED","Membership Object is outside the package");
         memberships.store((String)membership.get("id"),CoreRepository.id(repo.membership(object)));
     }
+    if(clone)repo.beginCloneGeometryBatch(namespace);
     for(Object raw:(List<?>)graph.get("descriptors")) {
         var source=ValueCodec.map(raw);
         Node object=objectBySource.apply(source.get("objectId"));
@@ -218,9 +225,20 @@ private Map<String,Object> materialize(ExchangePackageCodec.PackageData pkg,Path
     for(Object raw:(List<?>)graph.get("classRelationships")){var edge=ValueCodec.map(raw);Node source=repo.entity("Class",namespace,classes.get(edge.get("sourceId"))),target=repo.entity("Class",namespace,classes.get(edge.get("targetId")));if(source==null||target==null)c.fail("VALIDATION_FAILED","Class Relationship endpoint is outside the package");var relation=repo.relationship(source,target,(String)edge.get("label"));if(relation==null)relation=repo.createRelationship(source,target,(String)edge.get("label"),Map.of(),c.actorId);classRelationships.store((String)edge.get("id"),CoreRepository.id(relation));}
     Map<String,String> mappedNames=new AbstractMap<>(){@Override public String get(Object key){Object value=classMap.get(key);return value instanceof String text?text:null;}@Override public Set<Entry<String,String>> entrySet(){return Collections.emptySet();}};for(Object raw:(List<?>)graph.get("patterns")){var p=ValueCodec.map(raw);Map<String,Object> definition=ImportSemantics.mapPatternClasses(ValueCodec.map(p.get("definition")),mappedNames);Node existing=repo.find("Pattern",Map.of("namespaceId",namespace,"name",p.get("name")));if(existing==null)existing=repo.create("Pattern",namespace,c.actorId,Json.map("name",p.get("name"),"definition",Json.write(definition),"comment",p.getOrDefault("comment","")));else if(!ImportSemantics.samePatternDefinition((String)existing.getProperty("definition"),definition,ImportSemantics.namespaceSchema(repo,namespace))||!Objects.equals(existing.getProperty("comment",""),p.getOrDefault("comment","")))c.fail("IMPORT_CONFLICT","Pattern name conflicts");patterns.store((String)p.get("id"),CoreRepository.id(existing));}
     for(Object raw:(List<?>)graph.get("userTools")){var tool=ValueCodec.map(raw);Node existing=repo.find("UserTool",Map.of("namespaceId",namespace,"name",tool.get("name")));if(existing==null)existing=repo.create("UserTool",namespace,c.actorId,Json.map("name",tool.get("name"),"data",tool.get("data"),"comment",tool.getOrDefault("comment","")));else if(!Objects.equals(existing.getProperty("data"),tool.get("data")))c.fail("IMPORT_CONFLICT","User Tool name conflicts");userTools.store((String)tool.get("id"),CoreRepository.id(existing));}
-    if(selection==ResourceSelection.ALL_PACKAGE_RECORDS)new PatternService(c).validateNamespace(namespace);
+    if(clone) {
+        new PatternService(c).validateNamespace(namespace);
+        ImportService.recordCloneTiming(c,"graph-materialization",graphStarted);
+        long spatialStarted=System.nanoTime();
+        repo.finishCloneGeometryBatch();
+        ImportService.recordCloneTiming(c,"spatial-index",spatialStarted);
+    }
+    long waiting=System.nanoTime();
     if(overlapPublication)try{imported.finishPublication();}
     catch(IOException failure){throw ExceptionHandler.fail("RESOURCE_CORRUPT","Unable to materialize package resource");}
+    if(clone&&overlapPublication) {
+        ImportService.recordCloneTiming(c,"resource-publication-window",resourceStarted);
+        ImportService.recordCloneTiming(c,"resource-publication-wait",waiting);
+    }
     var identityMappings=Json.map("Namespace",Map.of((String)pkg.manifest().get("sourceNamespaceId"),namespace),"Class",classes,"ClassDescriptor",classDescriptors,"Object",objects,"DResource",resourcesMap,"DGeometry",geometriesMap,"Descriptor",descriptors,"Membership",memberships,"Relationship",relationships,"ClassRelationship",classRelationships,"Pattern",patterns,"UserTool",userTools);return Json.map("mapping",mapping,"identityMappings",identityMappings,"resourceMapping",resourcesMap,"createdClasses",longCount(classes),"createdObjects",createdObjects,"createdResources",longCount(resourcesMap),"createdRelationships",longSize((Collection<?>)graph.get("relationships")));
     }
 }

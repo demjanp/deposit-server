@@ -1444,6 +1444,8 @@ Use `null` for `rootIds` to export the active Namespace, or a nonempty list of O
 
 The start receipt includes `bufferedBatchBytes`, the maximum binary batch size. Send a Bolt byte array on the original authenticated connection and use the returned `nextOffset` for the next batch. Progress is provisional until `deposit.exchange.finishUpload` validates and flushes the archive and returns the ready package. If the writer connection or server stops first, start a new upload. Use a single upload method per stage.
 
+Server-scoped Bolt ZIP intake checks ZIP member lengths and CRCs and extracts resources without comparing their SHA-256 digests with their member names. Clone reads the staged ZIP without a separate package semantic validation pass. Use ZIPs from a trusted source for this workflow. Invalid graph records may fail during cloning, and an incorrect resource digest can cause a later read or export to fail integrity checks.
+
 Servers advertising `sizedExchangeZip` accept an optional nonnegative `bytes` length in ZIP upload metadata and reserve that much space when the upload begins. Use binary batches when declaring the length. Finalization checks the actual length against the declaration.
 
 Use the receiving Namespace UUID as the upload `scope` for an import into that Namespace. Select it before uploading and use a session with editor access. Use `server` for an upload intended for `deposit.import.cloneNamespace`.

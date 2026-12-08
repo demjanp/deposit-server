@@ -111,6 +111,15 @@ final class PackageArchiveIO {
             var identity=new ExchangePackageCodec.ArchiveIdentity(Files.size(archive),null);
             return new Contents(sizes.keySet(),sizes,readVerifiedJson(archive,context,identity,true));
         }
+        return readMembers(archive,context,resources,true,true);
+    }
+
+    static Contents receive(Path archive,PackageValidationContext context,Path resources,boolean verifyResources)throws IOException {
+        return readMembers(archive,context,resources,false,verifyResources);
+    }
+
+    private static Contents readMembers(Path archive,PackageValidationContext context,Path resources,
+            boolean extractJson,boolean verifyResources)throws IOException {
         Set<String> seen=context.workspace==null?new HashSet<>():context.workspace.set();
         Map<String,Long> sizes=context.workspace==null?new HashMap<>():context.workspace.map();
         Map<String,Long> spans=context.workspace==null?new HashMap<>():context.workspace.map();
@@ -125,8 +134,9 @@ final class PackageArchiveIO {
             if(!resource&&!Set.of("manifest.json","graph.json","history.json").contains(name))throw new IOException("Unsupported package member");
             if(!seen.add(name))throw new IOException("Duplicate package member");
             expanded[0]=checkedAdd(expanded[0],length);
-            Path target=resource?(resources==null?null:resources.resolve(name.substring(10))):context.directory.resolve(name);
-            MessageDigest address=resource?sha256():null;
+            Path target=resource?(resources==null?null:resources.resolve(name.substring(10))):
+                extractJson?context.directory.resolve(name):null;
+            MessageDigest address=resource&&verifyResources?sha256():null;
             try(var output=target==null?OutputStream.nullOutputStream():context.output(target)) {
                 for(int count;(count=stream.read(buffer))!=-1;) {
                     if(address!=null)address.update(buffer,0,count);
@@ -136,9 +146,9 @@ final class PackageArchiveIO {
             if(address!=null&&!HexFormat.of().formatHex(address.digest()).equals(name.substring(10)))
                 throw new IOException("Resource content does not match its content-addressed entry");
             sizes.put(name,length);
-            if(!resource)jsonFiles.put(name,target);
+            if(!resource&&target!=null)jsonFiles.put(name,target);
         });
-        if(!jsonFiles.containsKey("manifest.json")||!jsonFiles.containsKey("graph.json"))throw new IOException("Package requires manifest.json and graph.json");
+        if(!seen.contains("manifest.json")||!seen.contains("graph.json"))throw new IOException("Package requires manifest.json and graph.json");
         return new Contents(seen,sizes,jsonFiles);
     }
     static long checkedAdd(long left,long right)throws IOException {try{return Math.addExact(left,right);}catch(ArithmeticException e){throw new IOException("Package size is not representable",e);}}

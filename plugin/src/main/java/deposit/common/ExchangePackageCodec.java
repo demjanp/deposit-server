@@ -100,9 +100,14 @@ public final class ExchangePackageCodec {
     /** Validate ZIP structure and bind resources during authenticated upload finalization. */
     public static long receive(Path archive,Path resources,ExportRecords.StorageBudget budget,
             Runnable checkpoint)throws IOException {
+        return receive(archive,resources,budget,checkpoint,true);
+    }
+
+    public static long receive(Path archive,Path resources,ExportRecords.StorageBudget budget,
+            Runnable checkpoint,boolean verifyResources)throws IOException {
         Files.createDirectory(resources);
         try(var context=new PackageValidationContext(false,checkpoint,archive.getParent(),budget)) {
-            return PackageArchiveIO.read(archive,context,resources).sizes().size()-1L;
+            return PackageArchiveIO.receive(archive,context,resources,verifyResources).sizes().size()-1L;
         }
     }
 
@@ -110,6 +115,12 @@ public final class ExchangePackageCodec {
     public static <T> T withImportPackage(Path archive,ExportRecords.StorageBudget budget,
             Runnable checkpoint,java.util.function.Function<PackageData,T> action)throws IOException {
         return readPackage(archive,false,checkpoint,archive.getParent(),null,budget,null,true,true,true,action);
+    }
+
+    /** Read a server-scoped Bolt ZIP that already passed receiving-side ZIP checks. */
+    public static <T> T withCloneUpload(Path archive,ArchiveIdentity identity,ExportRecords.StorageBudget budget,
+            Runnable checkpoint,java.util.function.Function<PackageData,T> action)throws IOException {
+        return readPackage(archive,false,checkpoint,archive.getParent(),null,budget,identity,true,true,true,action);
     }
 
     /** Borrow the package payload under the caller's storage pin after checking the recorded archive size. */
@@ -122,7 +133,7 @@ public final class ExchangePackageCodec {
     private static <T> T readPackage(Path archive,boolean streaming,Runnable checkpoint,Path temporary,Path resources,
             ExportRecords.StorageBudget budget,ArchiveIdentity verified,boolean includeHistory,boolean adaptive,boolean resourcesStaged,
             java.util.function.Function<PackageData,T> finish)throws IOException {
-        boolean stage7Timing=verified==null&&stage7ValidationTimingEnabled();
+        boolean stage7Timing=(verified==null||adaptive)&&stage7ValidationTimingEnabled();
         long validationCall=stage7Timing?STAGE7_VALIDATION_SEQUENCE.incrementAndGet():0L;
         String validationLabel=stage7Timing?System.getProperty("deposit.stage7.validation.timing.label","unlabeled"):null;
         long validationStarted=stage7Timing?System.nanoTime():0L;
@@ -158,7 +169,7 @@ public final class ExchangePackageCodec {
                     originalManifest.put("files",manifest.get("files"));
                 }
                 payload=workspace==null?new PackageData(originalManifest,originalGraph,originalHistory):new PackageData(workspace.payload(manifest),workspace.payload(graph),history==null?null:workspace.payload(history));
-                if(stage7Timing){recordStage7ValidationTiming(validationLabel,validationCall,"semantic-validation",phaseStarted);recordStage7ValidationTiming(validationLabel,validationCall,"validation-total",validationStarted);}
+                if(stage7Timing){if(files!=null)recordStage7ValidationTiming(validationLabel,validationCall,"semantic-validation",phaseStarted);recordStage7ValidationTiming(validationLabel,validationCall,"validation-total",validationStarted);}
             } catch(IOException|RuntimeException failure) {
                 context.rethrowCheckpointFailure();
                 if(failure instanceof StorageAdmission.StoragePressureException pressure)throw pressure;

@@ -430,6 +430,10 @@ final class ExchangePackages extends BaseService {
     Stage createExport()throws IOException {return create(c.namespaceId,"creating",null,false,Long.MAX_VALUE,0L);}
     Path archive(Stage stage)throws IOException {return path(stage,"package.zip");}
     Path content(Stage stage)throws IOException {return path(stage,"content");}
+    static boolean cloneUpload(Stage stage,String grantKind) {
+        return RECEIVING.equals(grantKind)&&"server".equals(stage.scope())&&"zip".equals(stage.inputKind());
+    }
+
     Map<String,Object> publish(Stage stage,String kind,boolean history,ExportRecords.StorageBudget budget)throws IOException {
         return publish(stage,kind,history,budget,new ExchangePackageCodec.ArchiveIdentity(Files.size(archive(stage)),null),null,0);
     }
@@ -439,10 +443,11 @@ final class ExchangePackages extends BaseService {
         var resources=content(stage);
         long validating=System.nanoTime();
         long count=RECEIVING.equals(kind)
-            ? ExchangePackageCodec.receive(archive,resources,budget,this::checkpoint)
+            ? ExchangePackageCodec.receive(archive,resources,budget,this::checkpoint,!cloneUpload(stage,kind))
             : ExchangePackageCodec.prepareExport(archive,resources,budget,this::checkpoint);
         long flushing=System.nanoTime();
         try(var channel=FileChannel.open(archive,StandardOpenOption.WRITE)){channel.force(true);}
+        c.server.storagePoint("exchange-archive-flushed");
         if(sized!=null)sized.reportTiming(stage.id(),drainNanos,flushing-validating,System.nanoTime()-flushing);
         long expires=now()+RETENTION;
         String grant=UUID.randomUUID().toString();

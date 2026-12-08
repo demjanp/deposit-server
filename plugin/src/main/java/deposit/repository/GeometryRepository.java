@@ -17,10 +17,14 @@ public final class GeometryRepository {
     private final Transaction tx;private final CoreRepository core;private final SpatialDatabaseService spatial;
     private final Map<String,EditableLayer> layers;private final ServerContext server;
     private final KernelTransaction kernel;
+    private final IndexManager indexManager;
+    private Map<Object,List<Node>> cloneLayers;
+    private String cloneNamespace;
     public GeometryRepository(Transaction tx,CoreRepository core) {
         this.tx=tx;this.core=core;var internal=(InternalTransaction)tx;
         server=ServerContext.forDatabase(internal.getDatabaseId());
-        spatial=new SpatialDatabaseService(new IndexManager(server.database(),internal.securityContext()));
+        indexManager=new IndexManager(server.database(),internal.securityContext());
+        spatial=new SpatialDatabaseService(indexManager);
         kernel=internal.kernelTransaction();layers=server.state(kernel).geometryLayers;
     }
     public static String layerName(String ns,Object srid) {return "deposit_geometry_"+ns+"_"+(srid==null?"unknown":"srid_"+srid);}
@@ -73,7 +77,10 @@ public final class GeometryRepository {
         return writeRestored(descriptor,normalized,actor,restoredId,false);
     }
     private boolean writeRestored(Node descriptor,Object normalized,String actor,String restoredId,boolean verified) {
-        Node node=geometry(descriptor);if(node!=null&&Objects.equals(value(node),normalized)&&(restoredId==null||restoredId.equals(CoreRepository.id(node)))){verifyIndex(node);return false;}
+        Node node=geometry(descriptor);
+        if(cloneLayers!=null&&(node!=null||!cloneNamespace.equals(descriptor.getProperty("namespaceId"))))
+            throw new IllegalStateException("Geometry batch requires fresh clone descriptors");
+        if(node!=null&&Objects.equals(value(node),normalized)&&(restoredId==null||restoredId.equals(CoreRepository.id(node)))){verifyIndex(node);return false;}
         if(node!=null)removeIndex(node);
         if(normalized==null) {if(node==null)return false;descriptor.getSingleRelationship(RelationshipType.withName("HAS_GEOMETRY"),Direction.OUTGOING).delete();node.delete();return true;}
         var data=ValueCodec.map(normalized);
@@ -81,9 +88,62 @@ public final class GeometryRepository {
         else if(restoredId!=null&&!restoredId.equals(CoreRepository.id(node)))node.setProperty("id",restoredId);
         String type=verified?GeometryCodec.verifiedType((String)data.get("wkt")):GeometryCodec.validateMetadata(data);
         core.update(node,data,actor);node.setProperty("geometryType",type);node.removeProperty("bbox");server.storagePoint("geometry-update");
+        if(cloneLayers!=null) {
+            cloneLayers.computeIfAbsent(data.get("srid"),key->new ArrayList<>()).add(node);
+            return true;
+        }
         var layer=layer(layerName((String)descriptor.getProperty("namespaceId"),data.get("srid")),data.get("srid"),true);
         layer.add(tx,node);server.storagePoint("geometry-registration");layer.finalizeTransaction(tx);return true;
     }
+    void beginCloneBatch(String namespace) {
+        if(cloneLayers!=null)throw new IllegalStateException("Geometry batch already open");
+        cloneNamespace=namespace;
+        cloneLayers=new LinkedHashMap<>();
+    }
+
+    void finishCloneBatch() {
+        for(var entry:cloneLayers.entrySet()) {
+            kernel.assertOpen();
+            Object srid=entry.getKey();
+            String name=layerName(cloneNamespace,srid);
+            EditableLayer stored=layer(name,srid,true);
+            List<Node> nodes=entry.getValue();
+            if(nodes.size()<3) {
+                for(Node node:nodes)stored.add(tx,node);
+                server.storagePoint("geometry-registration");
+                stored.finalizeTransaction(tx);
+                continue;
+            }
+
+            // Reopen over the stock layer node so the persisted encoder and layer classes stay standard.
+            var batch=new CloneLayer();
+            batch.initialize(tx,indexManager,name,stored.getLayerNode(tx),false);
+            layers.put(name,batch);
+            batch.addPreservingWkt(tx,nodes,kernel::assertOpen);
+            server.storagePoint("geometry-registration");
+            batch.finalizeTransaction(tx);
+        }
+        cloneLayers=null;
+        cloneNamespace=null;
+    }
+
+    private static final class CloneLayer extends EditableLayerImpl {
+        void addPreservingWkt(Transaction tx,List<Node> nodes,Runnable checkpoint) {
+            if(getIndex().count(tx)!=0)throw new IllegalStateException("Clone spatial layer is not empty");
+            // The pinned R-tree only uses its rebuild branch when the tree already has an entry.
+            add(tx,nodes.getFirst());
+            var encoder=getGeometryEncoder();
+            List<Node> rest=nodes.subList(1,nodes.size());
+            for(Node node:rest) {
+                checkpoint.run();
+                encoder.ensureIndexable(encoder.decodeGeometry(node),node);
+                memorizeNodeMeta(node);
+            }
+            indexWriter.add(tx,rest);
+            checkpoint.run();
+        }
+    }
+
     public void deleteLayers(String namespace) {
         lock();for(String name:spatial.getLayerNames(tx))if(name.startsWith("deposit_geometry_"+namespace+"_")) {spatial.deleteLayer(tx,name,new NullListener());layers.remove(name);}
     }

@@ -253,7 +253,10 @@ public final class CoreRepository implements CoreProjectionRepository.Access {
         if(reuse&&state.namespaceRoles.containsKey(namespace))return state.namespaceRoles.get(namespace);
         return role(user,namespace);
     }
-    /** Materialize a value from a validated package, including import-scoped resource attachments. */
+    public void beginCloneGeometryBatch(String namespace) { geometry().beginCloneBatch(namespace); }
+    public void finishCloneGeometryBatch() { geometry().finishCloneBatch(); }
+
+    /** Materialize a value from a package, including import-scoped resource attachments. */
     public boolean writeImportedValue(Node descriptor,String type,Object value,String actor,ResourceRepository.ImportedResources imported) {
         if(!"DResource".equals(type)||value==null)return writeValue(descriptor,type,value,actor,true);
         boolean changed=resources().writeImported(descriptor,value,actor,imported);
