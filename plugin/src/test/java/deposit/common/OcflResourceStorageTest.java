@@ -38,7 +38,7 @@ class OcflResourceStorageTest {
     @Test void separateIdsRangesEmptyRangeAndIndependentStreams()throws Exception{
         try(var storage=new OcflResourceStorage(root,work)){
             String other="22345678-1234-4234-8234-123456789012";storage.publish(content(),source);storage.publish(new ResourceStorage.Content(other,NAME,3,HASH),source);
-            assertEquals(2,storage.discover().size());assertNotEquals(object(ID),object(other));
+            assertEquals(2,StoredResourceTestFiles.ids(root).size());assertNotEquals(object(ID),object(other));
             try(var range=storage.open(content(),1,2);var full=storage.open(content(),0,3)){assertArrayEquals(new byte[]{98,99},range.readAllBytes());assertArrayEquals(new byte[]{97,98,99},full.readAllBytes());}
             try(var empty=storage.open(content(),3,0)){assertEquals(-1,empty.read());}
             assertThrows(IOException.class,()->storage.open(content(),2,2));
@@ -111,7 +111,7 @@ class OcflResourceStorageTest {
             assertThrows(IOException.class,()->storage.publishImportedBatch(invalid,()->{}));
             storage.assertWorkClean();
             for(var file:invalid)storage.purge(file.content().resourceId());
-            assertEquals(files.size(),storage.discover().size());
+            assertEquals(files.size(),StoredResourceTestFiles.ids(root).size());
         }
     }
     @Test void immutableMetadataDoesNotApplyAResourceSizePolicyCeiling()throws Exception{
@@ -144,13 +144,11 @@ class OcflResourceStorageTest {
     @Test void workRecoveryPreservesUploadSourceAndPublishedContent()throws Exception{
         try(var storage=new OcflResourceStorage(root,work)){storage.publish(content(),source);Files.createDirectories(work.resolve("interrupted/content"));Files.writeString(work.resolve("interrupted/content/partial"),"partial");storage.recoverWork();assertEquals("abc",Files.readString(source));storage.verify(content());try(var entries=Files.list(work)){assertEquals(0,entries.count());}}
     }
-    @Test void incompleteInstallationsForeignFilesAndUnsafeIdentitiesFailExplicitly()throws Exception{
+    @Test void unsafeIdentitiesAndMissingPayloadsFailExplicitly()throws Exception{
         try(var storage=new OcflResourceStorage(root,work)){
-            Files.createDirectories(object(ID));assertThrows(IOException.class,storage::discover);storage.purge(ID);
-            Files.writeString(root.resolve("unexpected.part"),"partial");assertThrows(IOException.class,storage::discover);Files.delete(root.resolve("unexpected.part"));
             for(String bad:List.of("../outside","C:/escape",ID.toUpperCase()+".","CON"))assertThrows(IOException.class,()->storage.publish(new ResourceStorage.Content(bad,NAME,3,HASH),source));
             for(String bad:List.of("../outside","a/b","a\\b","..","name:stream"))assertThrows(IOException.class,()->storage.publish(new ResourceStorage.Content(ID,bad,3,HASH),source));
-            storage.publish(content(),source);Files.delete(object(ID).resolve("v1/content").resolve(NAME));assertThrows(IOException.class,()->storage.open(content(),3,0));assertThrows(IOException.class,storage::discover);
+            storage.publish(content(),source);Files.delete(object(ID).resolve("v1/content").resolve(NAME));assertThrows(IOException.class,()->storage.open(content(),3,0));
         }
     }
     @Test void depositConfigurationRejectsLegacyOverlapAndStagingEscapes()throws Exception{

@@ -330,7 +330,7 @@ class Stage7CapacityTest {
             }
         });
     }
-    private Set<String> storageIds() throws Exception {var ids=new HashSet<String>();for(var content:server.storage.content.discover())ids.add(content.resourceId());return ids;}
+    private Set<String> storageIds() throws Exception {return StoredResourceTestFiles.ids(server.storage.files.root.resolve("ocfl"));}
     private Set<String> admissions(UUID operation)throws Exception {var ids=new TreeSet<String>();try(var paths=Files.list(server.storage.files.root.resolve("admission"))){for(Path path:paths.filter(Files::isRegularFile).toList())if(Files.readString(path).contains(operation.toString()))ids.add(path.getFileName().toString());}return ids;}
     private Set<String> admissionKinds(UUID operation)throws Exception {var kinds=new TreeSet<String>();try(var paths=Files.list(server.storage.files.root.resolve("admission"))){for(Path path:paths.filter(Files::isRegularFile).toList()){var row=Json.read(Files.readString(path));if(operation.toString().equals(row.get("operationId")))kinds.add((String)row.get("ownerKind"));}}return kinds;}
     private static long countNodes(Transaction tx,String label){try(var nodes=tx.findNodes(Label.label(label))){return nodes.stream().count();}}

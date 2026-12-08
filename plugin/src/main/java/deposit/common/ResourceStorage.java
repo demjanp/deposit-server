@@ -24,8 +24,6 @@ public interface ResourceStorage extends AutoCloseable {
     /** Return a single bounded range after verifying its stored bytes. */
     byte[] readChunk(Content content, long offset, int length) throws IOException;
     boolean exists(String resourceId) throws IOException;
-    /** Discovery does not create application identity or confer access. */
-    List<Content> discover() throws IOException;
     long physicalBytes(String resourceId) throws IOException;
     /** Idempotent complete-object deletion, called only after Deposit authorizes pruning. */
     void purge(String resourceId) throws IOException;

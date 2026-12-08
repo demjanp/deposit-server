@@ -110,7 +110,7 @@ class TabularListenerAvailabilityTest {
         });
     }
     Set<Path> privateStaging()throws Exception{try(var paths=Files.walk(server.storage.files.root.resolve("staging"))){return paths.filter(Files::isRegularFile).collect(java.util.stream.Collectors.toSet());}}
-    Set<ResourceStorage.Content> published()throws Exception{return new HashSet<>(server.storage.content.discover());}
+    Set<String> published()throws Exception{return StoredResourceTestFiles.ids(server.storage.files.root.resolve("ocfl"));}
     void assertUnavailable(String format)throws Exception {
         var beforeCounts=counts();var beforePublished=published();var beforePrivate=privateStaging();
         var failure=assertThrows(ExceptionHandler.DepositException.class,()->save(format,true,UUID.randomUUID().toString()));

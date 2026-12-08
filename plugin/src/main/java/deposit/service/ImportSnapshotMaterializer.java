@@ -85,7 +85,7 @@ private Map<String,Object> materialize(ExchangePackageCodec.PackageData pkg,Path
             &&(owner.publicationFailed()||owner.publicationStarted()&&!committed[0]);
     };
     // Register cleanup before database admission, which can fail before publication.
-    c.state.release.add(()->{if(uncommittedPublication.getAsBoolean()){c.server.storage.diagnostic="Uncommitted import publication retained for startup orphan reconciliation";return;}try{c.server.storage.admission.close(admission);}catch(IOException failure){c.server.storage.diagnostic="Import storage admission cleanup pending";}});
+    c.state.release.add(()->{if(uncommittedPublication.getAsBoolean()){c.server.storage.diagnostic="Uncommitted import publication retained without a durable receipt";return;}try{c.server.storage.admission.close(admission);}catch(IOException failure){c.server.storage.diagnostic="Import storage admission cleanup pending";}});
     ImportWriteBudget writeBudget=ImportWriteBudget.forRequest(c,receiptScope,namespace);
     writeBudget.retainOnUncommittedPublication(uncommittedPublication);
     writeBudget.reserveGraph(graph,currentResourceIds);

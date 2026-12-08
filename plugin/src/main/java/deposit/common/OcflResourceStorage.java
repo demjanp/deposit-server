@@ -265,33 +265,6 @@ public final class OcflResourceStorage implements ResourceStorage {
         if(bytes.length!=length||input.read()!=-1)throw new IOException("Incomplete resource range");
         return bytes;
     }
-    @Override public List<Content> discover()throws IOException {
-        var result=new ArrayList<Content>();
-        try(var ids=repository.listObjectIds()){
-            for(String resourceId:ids.toList()){
-                var object=profile(resourceId);var file=object.getFiles().iterator().next();
-                long size;try(var in=file.getStream()){size=in.transferTo(OutputStream.nullOutputStream());}
-                String checksum=file.getFixity().get(DigestAlgorithmRegistry.sha256);
-                Content content=new Content(resourceId,file.getPath(),size,checksum);metadata(content);result.add(content);
-            }
-        }catch(IOException e){throw e;}catch(RuntimeException e){throw new IOException("OCFL discovery failed",e);}
-        // Library enumeration finds inventories. Separately reject incomplete installations,
-        // misplaced objects and foreign files; never turn each inventory file into an orphan.
-        Set<Path> found=new HashSet<>();for(var content:result)found.add(objectRoot(content.resourceId()));
-        inspectDirectories(root,0,found);
-        return result;
-    }
-    private void inspectDirectories(Path directory,int depth,Set<Path> found)throws IOException {
-        try(var entries=Files.list(directory)){
-            for(Path path:entries.toList()){
-                String name=path.getFileName().toString();checkEntry(path);
-                if(depth==0&&Set.of("0=ocfl_1.1","ocfl_1.1.md","ocfl_extensions_1.0.md",EXTENSION+".md","ocfl_layout.json","extensions").contains(name))continue;
-                if(!Files.isDirectory(path,LinkOption.NOFOLLOW_LINKS)||!name.matches(depth<3?"[0-9a-f]{3}":"[0-9a-f]{64}"))throw new IOException("Unexpected OCFL root entry: "+root.relativize(path));
-                if(depth==3){if(!found.contains(path))throw new IOException("Incomplete or misplaced OCFL installation");}
-                else inspectDirectories(path,depth+1,found);
-            }
-        }
-    }
     @Override public long physicalBytes(String resourceId)throws IOException {
         Path path=objectRoot(resourceId);if(!Files.exists(path,LinkOption.NOFOLLOW_LINKS))return 0;checkTree(path);
         long result=0;try(var paths=Files.walk(path)){for(Path file:paths.filter(p->Files.isRegularFile(p,LinkOption.NOFOLLOW_LINKS)).toList())try{result=Math.addExact(result,Files.size(file));}catch(ArithmeticException overflow){throw new IOException("OCFL physical size is not representable",overflow);}}return result;

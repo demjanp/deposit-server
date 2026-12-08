@@ -64,11 +64,17 @@ class ShutdownControlTest {
             var wrongType=new LinkedHashMap<>(identity);String id=UUID.randomUUID().toString();wrongType.put("requestId",id);wrongType.put("pid",String.valueOf(identity.get("pid")));assertFalse(ShutdownControl.validRequest(wrongType,identity,id));
         }finally{server.shutdown();ServerContext.detach(database);}
     }
-    @Test void failedCleanupStaysClosedAndDuplicateRequestsReceiveFailure()throws Exception{
+    @Test void failedCleanupStaysClosedAndNewRequestRetries()throws Exception{
         UUID database=UUID.randomUUID();ServerContext server=ServerContext.attach(database);Path secrets=protectedDirectory();AtomicInteger calls=new AtomicInteger();
-        try(var control=new ShutdownControl(server,secrets,database,temporary,()->{calls.incrementAndGet();throw new IllegalStateException("injected initialization cleanup failure");})){
+        try(var control=new ShutdownControl(server,secrets,database,temporary,()->{
+            if(calls.incrementAndGet()==1)throw new IllegalStateException("injected initialization cleanup failure");
+        })){
             var identity=identity(secrets);String first=request(secrets,identity);ack(control,secrets,identity,first,"failed");
-            String second=request(secrets,identity);ack(control,secrets,identity,second,"failed");assertEquals(1,calls.get());assertThrows(IllegalStateException.class,server::requireReady);
+            assertThrows(IllegalStateException.class,server::requireReady);
+            control.poll();assertEquals(1,calls.get(),"the same request cannot retry cleanup");
+            String second=request(secrets,identity);var completed=ack(control,secrets,identity,second,"complete");
+            assertEquals(true,completed.get("storageClosed"));assertEquals(2,calls.get());
+            ack(control,secrets,identity,first,"failed");
         }finally{server.shutdown();ServerContext.detach(database);}
     }
     @Test void terminalSuccessWaitsForAdmittedTransactionCompletionCallbacks()throws Exception{

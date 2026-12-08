@@ -3,7 +3,6 @@ package deposit.common;
 import static deposit.repository.ResourceRepository.*;
 import deposit.repository.CoreRepository;
 import deposit.repository.ResourceRepository;
-import deposit.repository.ResourceTransferStore.Cleanup;
 import deposit.repository.ResourceTransferStore.Transfer;
 import deposit.repository.PruneRepository.Item;
 import java.io.IOException;
@@ -12,12 +11,10 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
-import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import org.neo4j.graphdb.Node;
@@ -171,7 +168,7 @@ final class StorageMaintenanceJobs {
         }
     }
 
-    void process(String id,boolean recovery) {
+    void process(String id) {
         try(var tx=db.beginTx()) {
             var core=core(tx);
             var resources=new ResourceRepository(tx,core);
@@ -194,8 +191,8 @@ final class StorageMaintenanceJobs {
             resources.expire(id);
             var completed=resource.completed();
             if(completed!=null) {
-                if(recovery||transfer!=null&&transfer.stagingPath()!=null)content.get().verify(resources.content(completed));
                 if(transfer!=null&&transfer.stagingPath()!=null) {
+                    content.get().verify(resources.content(completed));
                     server.storagePoint("staging-cleanup-before");
                     deleteUploadStaging(transfer);
                     server.storagePoint("staging-cleanup-after");
@@ -207,7 +204,6 @@ final class StorageMaintenanceJobs {
             tx.commit();
         } catch(Exception failure) {
             recordFailure(id,"Resource recovery pending: "+failure.getClass().getSimpleName());
-            if(recovery)throw new IllegalStateException("Cannot reconcile resource "+id,failure);
         }
     }
 
@@ -386,43 +382,6 @@ final class StorageMaintenanceJobs {
             transfers.delete(id);
             tx.commit();
         }
-    }
-
-    void discoverOrphans() {
-        Set<String> knownIds=new HashSet<>(),knownStaging=new HashSet<>();
-        var transfers=server.storage.transfers;
-        try(var tx=db.beginTx()){
-            for(Node resource:core(tx).nodes("DResource",Map.of()))knownIds.add(CoreRepository.id(resource));
-        }
-        for(var transfer:transfers.scoped(null)){
-            knownIds.add(transfer.resource());
-            if(transfer.stagingPath()!=null)knownStaging.add(transfer.stagingPath());
-        }
-        knownStaging.addAll(server.storage.importPlans.stagingPaths());
-        knownStaging.addAll(server.storage.tables.stagingPaths());
-        final String unknown="00000000-0000-0000-0000-000000000000";
-        try {
-            for(var orphan:transfers.quarantined("",-1)) {
-                if(orphan.stagingPath()!=null){
-                    if(!Files.notExists(files.path(orphan.stagingPath()),LinkOption.NOFOLLOW_LINKS))knownStaging.add(orphan.stagingPath());
-                    else transfers.clearQuarantine(orphan.id());
-                }else if(content.get().exists(orphan.id()))knownIds.add(orphan.id());
-                else transfers.clearQuarantine(orphan.id());
-            }
-            for(var found:content.get().discover())if(!knownIds.contains(found.resourceId()))
-                transfers.quarantine(new Cleanup(found.resourceId(),unknown,found.storedFilename(),null,found.bytes(),
-                    found.checksum(),server.sessionTime()));
-            try(var paths=Files.walk(files.root.resolve("staging"))) {
-                for(Path path:paths.filter(p->Files.isRegularFile(p,LinkOption.NOFOLLOW_LINKS)).toList()) {
-                    String relative=files.root.relativize(path).toString().replace('\\','/');
-                    if(knownStaging.contains(relative) || relative.startsWith("staging/exchange/")
-                            && server.storage.exchange.hasStage(relative.split("/",4)[2]))continue;
-                    files.path(relative);
-                    transfers.quarantine(new Cleanup(UUID.randomUUID().toString(),unknown,null,relative,
-                        Files.size(path),ResourceFiles.checksum(path),server.sessionTime()));
-                }
-            }
-        }catch(Exception failure){throw new IllegalStateException("Cannot reconcile resource orphans",failure);}
     }
 
     void expireQuarantine() throws IOException {

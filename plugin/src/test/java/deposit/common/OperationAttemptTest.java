@@ -1869,7 +1869,7 @@ class OperationAttemptTest {
         }
         Actor admin=renew(a);
         var jobs=new StorageMaintenanceJobs(server,database,server.storage.files,()->server.storage.content,message->{});
-        jobs.process(resource,false);
+        jobs.process(resource);
         var scope=Json.map("scope","namespace","minimumAgeHours",0L);
         assertFalse(((List<?>)call(admin,admin.control,"deposit.admin.pruneResources",List.of(scope),null).get("candidateIds")).contains(resource));
         jobs.expireTables();
@@ -2547,9 +2547,9 @@ class OperationAttemptTest {
                 assertEquals(1,intents.size());
                 assertEquals(2,((List<?>)ValueCodec.map(intents.getFirst().get("writeIntent")).get("resourceIds")).size());
             }
-            assertEquals(1,server.storage.content.discover().size());
+            assertEquals(1,StoredResourceTestFiles.ids(server.storage.files.root.resolve("ocfl")).size());
             server.storage.recover();
-            assertTrue(server.storage.content.discover().isEmpty());
+            assertTrue(StoredResourceTestFiles.ids(server.storage.files.root.resolve("ocfl")).isEmpty());
             String operation=operationId(clock.get());
             begin(receiver,operation,receiver.namespace,"deposit.import.exchange",apply);
             var result=call(receiver,receiver.execution,"deposit.import.exchange",apply,operation);

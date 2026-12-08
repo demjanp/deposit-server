@@ -101,7 +101,7 @@ public final class StorageManager implements AutoCloseable {
     Executor exchangeWrites() { return exchangeWrites; }
 
     @Override public void close() {
-        worker.shutdownNow();
+        worker.shutdown();
         try {
             if (!worker.awaitTermination(10, TimeUnit.SECONDS)) throw new IllegalStateException("Resource maintenance did not stop");
         } catch (InterruptedException e) {
@@ -119,13 +119,7 @@ public final class StorageManager implements AutoCloseable {
         }
     }
 
-    private List<String> resourceIds(){
-        var resources=new TreeSet<>(ids("DResource"));
-        for(var transfer:transfers.scoped(null))resources.add(transfer.resource());
-        return List.copyOf(resources);
-    }
-
-    /** Startup reconciliation order is persisted purges, staging expiry, locations, orphans, then backend work. */
+    /** Settle interrupted transactions and their recorded storage work. */
     public void recover() {
         recoverCommitBoundary();
         recoverResources();
@@ -187,7 +181,6 @@ public final class StorageManager implements AutoCloseable {
     }
 
     void recoverResources() {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(50);
         try{deposit.repository.HistoryWorkspace.recover(files.path("staging/imports"));}
         catch(java.io.IOException failure){throw new IllegalStateException("Cannot reclaim private history indexes",failure);}
         operationMaintenance.recover();
@@ -198,17 +191,10 @@ public final class StorageManager implements AutoCloseable {
         catch (java.io.IOException e) { throw new IllegalStateException("Cannot expire staged operational data", e); }
         try { content.recoverWork(); }
         catch (java.io.IOException e) { throw new IllegalStateException("Cannot reconcile resource work", e); }
-        for (String id : resourceIds()) {
-            if (System.nanoTime() > deadline) throw new IllegalStateException("Resource recovery exceeded startup bound");
-            jobs.process(id, true);
-        }
         try { admission.reconcile(this::reconcileOutputIntent); }
         catch (java.io.IOException e) { throw new IllegalStateException("Cannot settle OCFL write intents", e); }
         operationMaintenance.finishCleanup();
-        jobs.discoverOrphans();
-        // Import apply publishes immutable OCFL objects before its Neo4j transaction commits.
-        // Only after orphan discovery and interrupted OCFL work recovery can a missing receipt
-        // prove that a reservation's transaction did not commit.
+        // Legacy imports without a receipt can still own published files.
         try { admission.reconcile(this::reconcileCommittedImportWritesAfterRecovery); }
         catch (java.io.IOException e) { throw new IllegalStateException("Cannot reconcile recovered import reservations", e); }
     }
@@ -463,8 +449,7 @@ public final class StorageManager implements AutoCloseable {
         try(var tx=db.beginTx()){
             CoreRepository core=new CoreRepository(tx,ZonedDateTime.now(java.time.ZoneOffset.UTC));
             var receipt=core.receipt(actor,receiptScope,reservation.operationId);
-            if(receipt==null)return !core.hasReceipt(receiptScope,reservation.operationId)
-                ?StorageAdmission.OwnerState.absent():StorageAdmission.OwnerState.uncertain();
+            if(receipt==null)return StorageAdmission.OwnerState.uncertain();
             if(!receiptScope.equals(receipt.scope())
                 ||!reservation.operationId.equals(receipt.operation()))
                 return StorageAdmission.OwnerState.uncertain();
@@ -514,23 +499,38 @@ public final class StorageManager implements AutoCloseable {
     private void tick() {
         try {
             operationMaintenance.tick();
-            jobs.expireImportPlans(); jobs.expireImportResults(); jobs.expireTables();
+            if (worker.isShutdown()) return;
+            jobs.expireImportPlans();
+            if (worker.isShutdown()) return;
+            jobs.expireImportResults();
+            if (worker.isShutdown()) return;
+            jobs.expireTables();
+            if (worker.isShutdown()) return;
             jobs.expireExchange();
+            if (worker.isShutdown()) return;
             exportGrants.prune(server.sessionTime());
             var pending=transfers.provisionalIds(transferCursor);
             transferCursor=pending.size()==128?pending.getLast():"";
             var resources=new TreeSet<>(ids("DResource"));
             resources.addAll(pending);
             for (String id : resources) {
-                if (Thread.currentThread().isInterrupted()) return;
-                jobs.process(id, false);
+                if (worker.isShutdown()) return;
+                jobs.process(id);
             }
-            for (String id : pruning.work()) jobs.collect(id);
+            for (String id : pruning.work()) {
+                if (worker.isShutdown()) return;
+                jobs.collect(id);
+            }
+            if (worker.isShutdown()) return;
             jobs.expireTransfers();
+            if (worker.isShutdown()) return;
             jobs.expireQuarantine();
-            for(String id:pruning.expired(server.sessionTime()-ResourceFiles.LEASE))
+            for(String id:pruning.expired(server.sessionTime()-ResourceFiles.LEASE)){
+                if (worker.isShutdown()) return;
                 if(pruning.items(id).stream().noneMatch(item->admission.hasCollectionDependency(item.id(),item.resource())))
                     pruning.delete(id);
+            }
+            if (worker.isShutdown()) return;
             // Runtime cleanup is safe only when a durable receipt proves the import transaction committed.
             admission.reconcileSettled(reservation->Set.of("ocfl-publication",StorageAdmission.IMPORT_PUBLICATION,"tabular-load","import-plan","export-scratch","exchange-stage").contains(reservation.ownerKind)
                 ?reconcileOutputIntent(reservation):reconcileRuntimeImportWrite(reservation));

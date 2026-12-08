@@ -1,12 +1,19 @@
 package deposit.common;
 
 import static org.junit.jupiter.api.Assertions.*;
+import deposit.repository.CoreRepository;
+import deposit.repository.ResourceRepository;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.ZonedDateTime;
 import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -31,7 +38,7 @@ class StorageManagerImportRecoveryTest {
     }
     @AfterEach void close(){if(storage!=null)storage.close();if(management!=null)management.shutdown();if(database!=null)ServerContext.detach(database.databaseId().databaseId().uuid());if(previousConfig==null)System.clearProperty("deposit.config");else System.setProperty("deposit.config",previousConfig);}
 
-    @Test void startupReleasesOnlyReceiptProvenOrphanedImportReservationsAfterRecovery()throws Exception {
+    @Test void startupReleasesOnlyReservationsWithMatchingCommittedReceipts()throws Exception {
         String scope=UUID.randomUUID().toString(),actor=UUID.randomUUID().toString(),operation=UUID.randomUUID().toString();
         var absent=reservation(scope,actor,operation);
         var committed=reservation(UUID.randomUUID().toString(),actor,UUID.randomUUID().toString());writeReceipt(committed,"valid");
@@ -43,7 +50,7 @@ class StorageManagerImportRecoveryTest {
 
         storage.recover();
 
-        assertFalse(Files.exists(storage.files.root.resolve("admission").resolve(absent.id+".json")),"missing receipt is authoritative only after startup recovery completes");
+        assertTrue(Files.exists(storage.files.root.resolve("admission").resolve(absent.id+".json")),"an import without a receipt can still own published files");
         assertFalse(Files.exists(storage.files.root.resolve("admission").resolve(committed.id+".json")),"a matching committed receipt and result release the owner");
         assertTrue(Files.exists(storage.files.root.resolve("admission").resolve(malformed.id+".json")),"a receipt with a missing result remains protected");
         assertTrue(Files.exists(storage.files.root.resolve("admission").resolve(mismatchedActor.id+".json")),"a receipt for a different actor cannot release the owner");
@@ -84,11 +91,50 @@ class StorageManagerImportRecoveryTest {
         try(var reservations=Files.list(storage.files.root.resolve("admission"))){assertEquals(0,reservations.count());}
     }
 
-    @Test void failedOrphanDiscoveryKeepsReceiptlessImportReservation()throws Exception {
+    @Test void startupIgnoresUntrackedFilesAndKeepsReceiptlessImportReservation()throws Exception {
         var reservation=reservation(UUID.randomUUID().toString(),UUID.randomUUID().toString(),UUID.randomUUID().toString());
         Path foreign=storage.files.root.resolve("ocfl").resolve("foreign.tmp");Files.writeString(foreign,"unrecognized OCFL content");
-        try{assertThrows(IllegalStateException.class,storage::recover);assertTrue(Files.exists(storage.files.root.resolve("admission").resolve(reservation.id+".json")),"startup must not release imports until orphan discovery completes");}
-        finally{Files.deleteIfExists(foreign);}
+        storage.recover();
+        assertEquals("unrecognized OCFL content",Files.readString(foreign));
+        assertTrue(Files.exists(storage.files.root.resolve("admission").resolve(reservation.id+".json")));
+    }
+
+    @Test void missingCompletedPayloadDoesNotBlockStartup()throws Exception {
+        String scope=UUID.randomUUID().toString(),actor=UUID.randomUUID().toString();
+        var content=new ResourceStorage.Content(UUID.randomUUID().toString(),"missing.txt",3,"0".repeat(64));
+        var timestamp=ZonedDateTime.now();
+        try(var tx=database.beginTx()){
+            var core=new CoreRepository(tx,timestamp);
+            core.createRestored("Namespace",null,actor,Json.map("name","Test","sequence",0L,"historyMode","disabled"),scope);
+            new ResourceRepository(tx,core).complete(scope,"missing.txt","text/plain",content,actor,timestamp);
+            tx.commit();
+        }
+
+        assertDoesNotThrow(storage::recover);
+        assertThrows(IOException.class,()->storage.content.open(content,0,3));
+    }
+
+    @Test void closingStorageLetsActiveMaintenanceFinishWithoutInterruptingIt()throws Exception {
+        var field=StorageManager.class.getDeclaredField("worker");
+        field.setAccessible(true);
+        var worker=(ScheduledExecutorService)field.get(storage);
+        var entered=new CountDownLatch(1);
+        var release=new CountDownLatch(1);
+        var work=worker.submit(()->{entered.countDown();return release.await(5,TimeUnit.SECONDS);});
+        assertTrue(entered.await(2,TimeUnit.SECONDS));
+        try(var closer=Executors.newSingleThreadExecutor()){
+            var closing=closer.submit(storage::close);
+            try{
+                long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(2);
+                while(!worker.isShutdown()&&System.nanoTime()<deadline)Thread.sleep(10);
+                assertTrue(worker.isShutdown());
+                assertFalse(closing.isDone());
+            }finally{release.countDown();}
+            closing.get(5,TimeUnit.SECONDS);
+            storage=null;
+            server.storage=null;
+            assertTrue(work.get(2,TimeUnit.SECONDS));
+        }
     }
 
     @Test void startupReclaimsOnlyOwnedHistoryScratchBeforeReleasingOldBaselineReservations()throws Exception{

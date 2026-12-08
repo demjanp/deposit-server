@@ -197,22 +197,6 @@ public final class ResourceTransferStore {
         });
     }
 
-    public void quarantine(Cleanup record) {
-        store.write(0,db -> {
-            try(var insert=db.prepareStatement("INSERT OR IGNORE INTO resource_cleanup VALUES (?,?,?,?,?,?,?)")) {
-                insert.setString(1,record.id());
-                insert.setString(2,record.namespace());
-                insert.setString(3,record.storedFilename());
-                insert.setString(4,record.stagingPath());
-                insert.setLong(5,record.bytes());
-                insert.setString(6,record.checksum());
-                insert.setLong(7,record.quarantinedAt());
-                insert.executeUpdate();
-            }
-            return null;
-        });
-    }
-
     public List<Cleanup> quarantined(String after,int limit) {
         return store.read(db -> {
             var records=new ArrayList<Cleanup>();

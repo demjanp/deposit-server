@@ -112,18 +112,6 @@ public final class ImportPlanRepository {
             }
         });
     }
-
-    public List<String> stagingPaths() {
-        return store.read(db -> {
-            var paths = new ArrayList<String>();
-            try (var query = db.prepareStatement("SELECT DISTINCT staging_path FROM import_plans WHERE staging_path IS NOT NULL");
-                 var rows = query.executeQuery()) {
-                while (rows.next()) paths.add(rows.getString(1));
-            }
-            return paths;
-        });
-    }
-
     public List<String> cleanupCandidates(long now) {
         return store.read(db -> {
             var ids = new ArrayList<String>();

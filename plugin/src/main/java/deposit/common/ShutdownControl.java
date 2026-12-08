@@ -107,14 +107,29 @@ final class ShutdownControl implements AutoCloseable {
                     if(!attrs.isRegularFile()||attrs.isSymbolicLink()||attrs.size()>MAX_BYTES){rejectedRequests.add(requestId);continue;}
                     Map<String,Object> request=readRequest(Files.readString(path));
                     if(!validRequest(request,identity,requestId)){rejectedRequests.add(requestId);continue;}
+                    if(progress!=null&&"failed".equals(progress.get("state"))){
+                        publishAcknowledgements();
+                        progress=null;
+                        drain=null;
+                    }
                     requests.add(requestId);
                     if(drain==null)drain=CompletableFuture.runAsync(this::drain,command->Thread.ofVirtual().name("deposit-pre-stop-drain").start(command));
                 }catch(RuntimeException ignored){rejectedRequests.add(requestId);/* Malformed requests have no authority. */}
             }
         }
         publishDescriptor();
+        publishAcknowledgements();
+    }
+    private void publishAcknowledgements()throws IOException {
         Map<String,Object> status=progress;
-        if(status!=null)for(String requestId:requests){if(status.equals(publishedAcknowledgements.get(requestId)))continue;var ack=new LinkedHashMap<>(identity);ack.put("requestId",requestId);ack.putAll(status);writeAtomic(runDirectory.resolve("ack-"+requestId+".json"),ack);publishedAcknowledgements.put(requestId,status);}
+        if(status==null)return;
+        for(String requestId:requests){
+            var previous=publishedAcknowledgements.get(requestId);
+            if(status.equals(previous)||previous!=null&&"failed".equals(previous.get("state")))continue;
+            var ack=new LinkedHashMap<>(identity);ack.put("requestId",requestId);ack.putAll(status);
+            writeAtomic(runDirectory.resolve("ack-"+requestId+".json"),ack);
+            publishedAcknowledgements.put(requestId,status);
+        }
     }
     static boolean validId(String value){try{return UUID.fromString(value).toString().equals(value);}catch(IllegalArgumentException e){return false;}}
     @SuppressWarnings("unchecked") static Map<String,Object> readRequest(String value){
@@ -137,7 +152,11 @@ final class ShutdownControl implements AutoCloseable {
             var stopping=new LinkedHashMap<>(admitted);stopping.put("state","admissionClosed");progress=Map.copyOf(stopping);
             server.shutdown();
             var complete=new LinkedHashMap<>(server.shutdownCounts());complete.put("state","complete");complete.put("storageClosed",server.storage==null);progress=Map.copyOf(complete);
-        }catch(Throwable failure){progress=Map.of("state","failed","error","Deposit cleanup did not complete");throw new CompletionException(failure);}
+        }catch(Throwable failure){
+            System.getLogger(getClass().getName()).log(System.Logger.Level.ERROR,"Deposit shutdown cleanup failed",failure);
+            progress=Map.of("state","failed","error","Deposit cleanup did not complete");
+            throw new CompletionException(failure);
+        }
     }
     private void publishDescriptor()throws IOException{var descriptor=new LinkedHashMap<>(identity);descriptor.putAll(server.shutdownCounts());if(!descriptor.equals(publishedDescriptor)){writeAtomic(directory.resolve("run.json"),descriptor);publishedDescriptor=descriptor;}}
     private void writeAtomic(Path target,Map<String,Object> value)throws IOException {

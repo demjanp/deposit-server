@@ -48,7 +48,7 @@ class ResourceRepositoryImportPublicationTest {
             tx.rollback();
         }
         storage.recover();
-        assertFalse(Files.exists(storage.files.root.resolve("admission").resolve(reservation.id+".json")),"startup recovery retires the uncommitted reservation after OCFL reconciliation");
+        assertTrue(Files.exists(storage.files.root.resolve("admission").resolve(reservation.id+".json")),"startup preserves the receiptless reservation while its published files remain");
         try(var input=storage.content.open(firstContent,0,firstContent.bytes())){assertEquals("0123456789",new String(input.readAllBytes(),java.nio.charset.StandardCharsets.UTF_8));}
         try(var input=storage.content.open(secondContent,0,secondContent.bytes())){assertEquals("abcdefg",new String(input.readAllBytes(),java.nio.charset.StandardCharsets.UTF_8));}
         storage.content.assertWorkClean();

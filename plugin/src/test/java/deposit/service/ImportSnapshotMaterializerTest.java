@@ -69,7 +69,7 @@ class ImportSnapshotMaterializerTest {
         }
     }
 
-    @Test void rollbackAfterPublicationRetainsReservationForOrphanReconciliation()throws Exception {
+    @Test void rollbackAfterUntrackedPublicationRetainsReservations()throws Exception {
         byte[] content="uncommitted publication bytes".getBytes(java.nio.charset.StandardCharsets.UTF_8);String checksum=ResourceFiles.checksum(content),sourceResource=UUID.randomUUID().toString(),actor=UUID.randomUUID().toString();Path archive=archive("rollback-publication.zip",checksum,content);
         String operation=UUID.randomUUID().toString();
         try(var tx=database.beginTx()){
@@ -81,7 +81,7 @@ class ImportSnapshotMaterializerTest {
         }
         try(var paths=Files.list(server.storage.files.root.resolve("admission"))){
             var rows=paths.toList();for(Path record:rows)System.out.println("ROLLBACK ADMISSION="+Files.readString(record));System.out.println("ROLLBACK_DIAGNOSTIC="+server.storage.diagnostic);assertEquals(2,rows.size(),"publication must not erase independent admission ownership on rollback");
-            assertEquals(1,server.storage.content.discover().size());for(Path path:rows){var record=Json.read(Files.readString(path));assertEquals(operation,record.get("operationId"));}
+            assertEquals(1,deposit.common.StoredResourceTestFiles.ids(server.storage.files.root.resolve("ocfl")).size());for(Path path:rows){var record=Json.read(Files.readString(path));assertEquals(operation,record.get("operationId"));}
         }
     }
 
