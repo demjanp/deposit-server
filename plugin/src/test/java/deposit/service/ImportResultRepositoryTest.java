@@ -120,6 +120,68 @@ class ImportResultRepositoryTest {
         }
     }
 
+    @Test void compactCloneSharesPairsAndPreservesEachViewsOrderAndExactLookup() throws Exception {
+        String cloneOperation=UUID.randomUUID().toString();
+        String key=UUID.randomUUID().toString(), resource=UUID.randomUUID().toString();
+        String flatOnly=UUID.randomUUID().toString();
+        String objectTarget=UUID.randomUUID().toString(),geometryTarget=UUID.randomUUID().toString();
+        String resourceTarget=UUID.randomUUID().toString(),onlyTarget=UUID.randomUUID().toString();
+        var resources=Map.of(resource,resourceTarget);
+        String id;
+        try(var tx=database.beginTx()) {
+            var c=context(tx,actor);c.operationId=cloneOperation;c.namespaceId=null;
+            var repo=new ImportResultRepository(c);
+            var outcome=repo.saveClone(cloneOperation,namespace,0L,Json.map(
+                "mapping",Json.map(resource,resourceTarget,key,geometryTarget,flatOnly,onlyTarget),
+                "identityMappings",Json.map("Object",Map.of(key,objectTarget),
+                    "DGeometry",Map.of(key,geometryTarget),"DResource",resources),
+                "resourceMapping",resources,"createdObjects",1L));
+            id=(String)outcome.get("resultId");
+            new CoreRepository(tx,c.timestamp).saveReceipt(c,"server","compact-clone-hash",new Outcome(null,null,outcome));
+            tx.commit();
+        }
+        try(var tx=database.beginTx()) {
+            var c=context(tx,actor);c.namespaceId=null;
+            var repo=new ImportResultRepository(c);
+            var envelope=repo.envelope(id);
+            Object lease=envelope.get("leaseId");
+            var first=repo.page(Json.map("resultId",id,"leaseId",lease,"collection","mapping","limit",1));
+            var rest=repo.page(Json.map("resultId",id,"leaseId",lease,"collection","mapping","limit",2,"cursor",first.get("nextCursor")));
+            assertEquals(List.of(resource),receiptPageKeys(first));
+            assertEquals(List.of(key,flatOnly),receiptPageKeys(rest));
+            assertEquals(geometryTarget,receiptValue(repo,id,lease,"mapping",key));
+            assertEquals(resourceTarget,receiptValue(repo,id,lease,"resourceMapping",resource));
+            for(var kind:Map.of("DGeometry",geometryTarget,"Object",objectTarget,"DResource",resourceTarget).entrySet()) {
+                String collection=(String)ValueCodec.map(receiptValue(repo,id,lease,"identityMappings",kind.getKey())).get("collection");
+                String source=kind.getKey().equals("DResource")?resource:key;
+                assertEquals(kind.getValue(),receiptValue(repo,id,lease,collection,source));
+                var page=repo.page(Json.map("resultId",id,"leaseId",lease,"collection",collection,"limit",1));
+                assertEquals(List.of(source),receiptPageKeys(page));
+                assertFalse((Boolean)repo.entry(Json.map("resultId",id,"leaseId",lease,"collection",collection,"key","absent")).get("found"));
+            }
+            tx.commit();
+        }
+        try(var db=java.sql.DriverManager.getConnection("jdbc:sqlite:"+temporary.resolve("resources/operational/operational.sqlite"));
+            var query=db.prepareStatement("SELECT count(*) FROM import_clone_pairs WHERE result_id=?")) {
+            query.setString(1,id);
+            try(var rows=query.executeQuery()) {assertTrue(rows.next());assertEquals(4,rows.getInt(1));}
+            assertTrue(storage.importResults.deleteSegments(id));
+            try(var rows=query.executeQuery()) {assertTrue(rows.next());assertEquals(0,rows.getInt(1));}
+        }
+    }
+
+    private static List<Object> receiptPageKeys(Map<String,Object> page) {
+        return ((List<?>)page.get("entries")).stream()
+            .map(entry->ValueCodec.map(ValueCodec.map(entry).get("key")).get("value")).toList();
+    }
+
+    private static Object receiptValue(ImportResultRepository repo,String id,Object lease,String collection,String key) {
+        var entry=repo.entry(Json.map("resultId",id,"leaseId",lease,"collection",collection,"key",key));
+        assertEquals(true,entry.get("found"));
+        var descriptor=ValueCodec.map(entry.get("value"));
+        return descriptor.get("type").equals("scalar")?descriptor.get("value"):descriptor;
+    }
+
     @Test void cloneResultIsPagedFromTheServerReceiptAndBoundToItsActor() {
         String cloneOperation=UUID.randomUUID().toString(),cloneNamespace=UUID.randomUUID().toString(),cloneResult;
         try(var tx=database.beginTx()) {

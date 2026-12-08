@@ -43,6 +43,7 @@ final class ImportResultRepository {
         var root=new Root(id,namespaceId,clone?"server":"namespace",c.actorId,operationId,kind,state,
             revision,planId,Long.MAX_VALUE,c.resultSourcePackage);
         results.create(root,unit);
+        if(clone)data=new CompactCloneResult(c,results,id).store(data);
         var metadata=new LinkedHashMap<String,Object>();
         for(var entry:data.entrySet()){
             String name=entry.getKey();
@@ -92,6 +93,8 @@ final class ImportResultRepository {
     }
 
     private Object describe(String resultId,Object value) {
+        if(value instanceof CompactCloneResult.Reference ref)
+            return Json.map("type","mapping","collection",ref.collection(),"count",ref.count());
         if(value instanceof Map<?,?> map && writtenMappings.containsKey(map))return writtenMappings.get(map);
         String kind=value instanceof Map<?,?>?"mapping":value instanceof Collection<?>?"sequence":null;
         if(kind!=null) {
@@ -365,7 +368,7 @@ final class ImportResultRepository {
     }
 
     private Entry lookup(String result,String collection,String key) {
-        for(var candidate:results.matchingKeys(result,collection,hash(key))) {
+        for(var candidate:results.matchingKeys(result,collection,key,()->hash(key))) {
             if(candidate.mapKey()!=null?key.equals(candidate.mapKey()):
                     candidate.keyLength()==key.getBytes(StandardCharsets.UTF_8).length && key.equals(decodeKey(result,candidate)))
                 return candidate;

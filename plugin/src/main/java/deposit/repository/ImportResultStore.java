@@ -23,6 +23,8 @@ public final class ImportResultStore {
     public record Collection(String id, String kind, long count, boolean advertised) {}
     public record Entry(long position, String value, String key, String mapKey, String keyHash, long keyLength) {}
     public record Segment(String collection, Entry entry) {}
+    public record CompactCollection(String id, String name, long count, boolean advertised, String backing) {}
+    public record CompactPair(String collection, long position, byte[] source, byte[] target, Long flatPosition) {}
 
     static final String ADVERTISED_DESCRIPTORS = """
         SELECT json_group_object(name,json_object('count',count,'kind',kind) ORDER BY name)
@@ -60,6 +62,27 @@ public final class ImportResultStore {
             ) STRICT
             """);
         sql.execute("CREATE INDEX import_result_key ON import_result_entries(result_id,collection_id,map_key_hash,position)");
+        initializeCompactResults(sql);
+    }
+
+    public static void initializeCompactResults(Statement sql) throws SQLException {
+        CloneResultStore.initialize(sql);
+    }
+
+    public static byte[] compactId(String text) { return CloneResultStore.pack(text); }
+
+    public void createCompactCollections(String id, List<CompactCollection> collections) {
+        store.writeResultSegments(256L*collections.size(),db->{
+            CloneResultStore.createCollections(db,id,collections);
+            return null;
+        });
+    }
+
+    public void appendCompact(String id, List<CompactPair> pairs, OperationalStore.ResultTiming timing) {
+        store.writeResultSegments(160L*pairs.size(),db->{
+            CloneResultStore.append(db,id,pairs);
+            return null;
+        },timing);
     }
 
     public void create(Root root, String unit) {
@@ -210,6 +233,8 @@ public final class ImportResultStore {
 
     public List<Entry> entries(String result, String collection, long position, int limit) {
         return store.read(db -> {
+            var compact=CloneResultStore.view(db,result,collection);
+            if(compact!=null)return CloneResultStore.read(db,result,compact,position,limit,null);
             try (var query = db.prepareStatement("""
                     SELECT * FROM import_result_entries WHERE result_id=? AND collection_id=? AND position>=?
                     ORDER BY position LIMIT ?
@@ -223,15 +248,18 @@ public final class ImportResultStore {
         });
     }
 
-    public List<Entry> matchingKeys(String result, String collection, String keyHash) {
+    public List<Entry> matchingKeys(String result, String collection, String key,
+            java.util.function.Supplier<String> keyHash) {
         return store.read(db -> {
+            var compact=CloneResultStore.view(db,result,collection);
+            if(compact!=null)return CloneResultStore.read(db,result,compact,0,1,key);
             try (var query = db.prepareStatement("""
                     SELECT * FROM import_result_entries WHERE result_id=? AND collection_id=? AND map_key_hash=?
                     ORDER BY position
                     """)) {
                 query.setString(1, result);
                 query.setString(2, collection);
-                query.setString(3, keyHash);
+                query.setString(3, keyHash.get());
                 return readEntries(query);
             }
         });
@@ -275,7 +303,8 @@ public final class ImportResultStore {
                     """)) {
                 entries.setString(1, id);
                 collections.setString(1, id);
-                return entries.executeUpdate() < 256 && collections.executeUpdate() < 256;
+                return CloneResultStore.deleteBatch(db,id) && entries.executeUpdate() < 256
+                    && collections.executeUpdate() < 256;
             }
         });
     }

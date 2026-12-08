@@ -22,7 +22,7 @@ import org.sqlite.SQLiteException;
 
 /** The private database shared by Deposit's operational repositories. */
 public final class OperationalStore implements AutoCloseable {
-    private static final int VERSION = 5;
+    private static final int VERSION = 6;
     private static final Set<PosixFilePermission> PRIVATE = PosixFilePermissions.fromString("rwx------");
     private final Path path;
     private final StorageAdmission admission;
@@ -58,6 +58,7 @@ public final class OperationalStore implements AutoCloseable {
                     });
                 }
                 verifyBinding(storeId);
+                upgradeCompactResults();
                 try (var statement = anchor.createStatement();
                      var rows = statement.executeQuery("PRAGMA journal_mode=WAL")) {
                     if (!rows.next() || !"wal".equalsIgnoreCase(rows.getString(1)))
@@ -159,13 +160,32 @@ public final class OperationalStore implements AutoCloseable {
 
     private void verifyBinding(StoreId store) throws SQLException, IOException {
         try (var statement = anchor.createStatement(); var rows = statement.executeQuery("PRAGMA user_version")) {
-            if (!rows.next() || rows.getInt(1) != VERSION) throw new IOException("Unexpected operational SQLite schema");
+            if (!rows.next() || (rows.getInt(1) != VERSION && rows.getInt(1) != 5))
+                throw new IOException("Unexpected operational SQLite schema");
         }
         try (var statement = anchor.createStatement();
              var rows = statement.executeQuery("SELECT store_created_at,store_random FROM server_state WHERE id=1")) {
             if (!rows.next() || rows.getLong(1) != store.getCreationTime() || rows.getLong(2) != store.getRandom())
                 throw new IOException("Operational SQLite belongs to a different Neo4j store");
         }
+    }
+
+    private void upgradeCompactResults() throws SQLException, IOException {
+        try(var statement=anchor.createStatement();var rows=statement.executeQuery("PRAGMA user_version")) {
+            if(rows.next()&&rows.getInt(1)==VERSION)return;
+        }
+        admission.operationalWrite(path,256*1024,()->{
+            anchor.setAutoCommit(false);
+            try(var sql=anchor.createStatement()) {
+                ImportResultStore.initializeCompactResults(sql);
+                sql.execute("PRAGMA user_version="+VERSION);
+                anchor.commit();
+            } catch(SQLException | RuntimeException failure) {
+                anchor.rollback();
+                throw failure;
+            } finally { anchor.setAutoCommit(true); }
+            return null;
+        });
     }
 
     @FunctionalInterface public interface SqlWork<T> { T run(Connection connection) throws SQLException; }
@@ -197,18 +217,35 @@ public final class OperationalStore implements AutoCloseable {
     }
 
     public <T> T write(long payloadBytes, SqlWork<T> work) {
-        return write(payloadBytes,work,false);
+        return write(payloadBytes,work,false,null);
     }
 
     /** Keep result segment commits durable while deferring small automatic checkpoints. */
     public <T> T writeResultSegments(long payloadBytes,SqlWork<T> work) {
-        return write(payloadBytes,work,true);
+        return writeResultSegments(payloadBytes,work,null);
     }
 
-    private <T> T write(long payloadBytes,SqlWork<T> work,boolean resultSegments) {
+    public <T> T writeResultSegments(long payloadBytes,SqlWork<T> work,ResultTiming timing) {
+        return write(payloadBytes,work,true,timing);
+    }
+
+    public static final class ResultTiming {
+        private int batches;
+        private long admission, open, sql, commit;
+        public String report() {
+            return String.format(java.util.Locale.ROOT,
+                "batches=%d admissionMs=%.3f openMs=%.3f sqlMs=%.3f commitMs=%.3f",
+                batches,admission/1e6,open/1e6,sql/1e6,commit/1e6);
+        }
+    }
+
+    private <T> T write(long payloadBytes,SqlWork<T> work,boolean resultSegments,ResultTiming timing) {
+        long submitted=System.nanoTime();
         try {
             // Reserve short-lived headroom for table/index pages, WAL and checkpoint growth.
             return admission.operationalWrite(path, Math.addExact(64 * 1024L, Math.multiplyExact(4, payloadBytes)), () -> {
+                long opening=System.nanoTime();
+                if(timing!=null)timing.admission+=opening-submitted;
                 // Retry acquisition only. A transaction or its callback must never be replayed.
                 try (var connection = openWriter(() -> connect(false))) {
                     if(resultSegments)try(var statement=connection.createStatement()) {
@@ -216,8 +253,16 @@ public final class OperationalStore implements AutoCloseable {
                     }
                     connection.setAutoCommit(false);
                     try {
+                        long writing=System.nanoTime();
+                        if(timing!=null)timing.open+=writing-opening;
                         T result = work.run(connection);
+                        long committing=System.nanoTime();
+                        if(timing!=null)timing.sql+=committing-writing;
                         connection.commit();
+                        if(timing!=null) {
+                            timing.commit+=System.nanoTime()-committing;
+                            timing.batches++;
+                        }
                         return result;
                     } catch (SQLException | RuntimeException e) {
                         connection.rollback();

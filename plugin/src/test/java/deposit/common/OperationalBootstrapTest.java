@@ -78,6 +78,25 @@ class OperationalBootstrapTest {
                 return values;
             });
             assertEquals(List.of("wal", "1", "2", "1000"), settings);
+            server.storage.operational.write(0,connection->{
+                try(var sql=connection.createStatement()) {
+                    sql.execute("DROP TABLE import_clone_pairs");
+                    sql.execute("DROP TABLE import_clone_views");
+                    sql.execute("PRAGMA user_version=5");
+                }
+                return null;
+            });
+            try(var upgraded=new OperationalStore(root,database,server.storage.admission)) {
+                int version=upgraded.read(connection->{
+                    try(var sql=connection.createStatement();
+                        var rows=sql.executeQuery("PRAGMA user_version")) {
+                        assertTrue(rows.next());
+                        return rows.getInt(1);
+                    }
+                });
+                assertEquals(6,version);
+            }
+
 
             var calls = new AtomicInteger();
             var busy = new SQLiteException("Busy after connection setup", SQLiteErrorCode.SQLITE_BUSY);
