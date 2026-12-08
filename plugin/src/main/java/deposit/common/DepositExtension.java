@@ -27,14 +27,14 @@ public final class DepositExtension extends ExtensionFactory<DepositExtension.De
                         server.initialize(dependencies.database());
                     } catch(Throwable failure) {server.initializationFailed(failure);}
                 });
-                try{control=ShutdownControl.start(server,dependencies.databaseId().databaseId().uuid(),()->awaitInitializer(initializer,60_000));}
-                catch(java.io.IOException failure){server.beginStop();awaitInitializer(initializer,60_000);throw new IllegalStateException("Cannot establish protected shutdown control",failure);}
+                try{control=ShutdownControl.start(server,dependencies.databaseId().databaseId().uuid(),()->awaitInitializer(initializer,0));}
+                catch(java.io.IOException failure){server.beginStop();awaitInitializer(initializer,0);throw new IllegalStateException("Cannot establish protected shutdown control",failure);}
             }
             @Override public void stop() {if(server!=null)server.beginStop();}
             @Override public void shutdown() {
                 if(control!=null)control.close();
                 if(server!=null)server.beginStop();
-                awaitInitializer(initializer,60_000);
+                awaitInitializer(initializer,0);
                 if(server!=null)server.shutdown();
                 if(server!=null) {dependencies.management().unregisterTransactionEventListener(dependencies.databaseId().name(),server);dependencies.monitors().removeMonitorListener(server);ServerContext.detach(dependencies.databaseId().databaseId().uuid());}
             }

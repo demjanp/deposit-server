@@ -172,7 +172,7 @@ final class PackageArchiveIO {
         if("subgraph".equals(manifest.get("scope"))&&Boolean.TRUE.equals(manifest.get("includeHistory")))throw new IOException("Subgraph packages do not include Namespace history");
         if("namespace".equals(manifest.get("scope"))&&!roots.isEmpty()||"subgraph".equals(manifest.get("scope"))&&roots.isEmpty())throw new IOException("Package roots differ from its scope");
         if(manifest.containsKey("maxHops"))PackageValueCodec.metadataInteger(manifest.get("maxHops"));
-        if(manifest.containsKey("maxHops")&&(!(manifest.get("maxHops") instanceof Number hops)||hops.longValue()<0||hops.longValue()>10))throw new IOException("Invalid traversal limit");
+        if(manifest.containsKey("maxHops")&&(!(manifest.get("maxHops") instanceof Number hops)||hops.longValue()<0))throw new IOException("Invalid traversal limit");
         if(manifest.containsKey("rootClassBoundary")&&!(manifest.get("rootClassBoundary") instanceof Boolean))throw new IOException("Invalid root boundary setting");
         if(manifest.containsKey("omittedEdgeCount"))PackageValueCodec.metadataInteger(manifest.get("omittedEdgeCount"));
         if(manifest.containsKey("omittedEdgeCount")&&(!(manifest.get("omittedEdgeCount") instanceof Number omitted)||omitted.longValue()<0))throw new IOException("Invalid omitted edge count");

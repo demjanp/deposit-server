@@ -1440,7 +1440,7 @@ Each procedure returns a `data` map. Export, upload start, Base64 chunks, finali
 
 ### Export and upload options
 
-Use `null` for `rootIds` to export the active Namespace, or a nonempty list of Object UUIDs for a subgraph. For a subgraph, `maxHops` ranges from `0` to `10` and defaults to `3`. `rootClassBoundary` defaults to `true` and prevents traversal across edges between two non-root Objects of the same Class as one of the roots. Whole-Namespace Exchange exports include persistent history when available and require owner access in that case.
+Use `null` for `rootIds` to export the active Namespace, or a nonempty list of Object UUIDs for a subgraph. For a subgraph, `maxHops` is a nonnegative integer and defaults to `16`. `rootClassBoundary` defaults to `true` and prevents traversal across edges between two non-root Objects of the same Class as one of the roots. Whole-Namespace Exchange exports include persistent history when available and require owner access in that case.
 
 The start receipt includes `bufferedBatchBytes`, the maximum binary batch size. Send a Bolt byte array on the original authenticated connection and use the returned `nextOffset` for the next batch. Progress is provisional until `deposit.exchange.finishUpload` validates and flushes the archive and returns the ready package. If the writer connection or server stops first, start a new upload. Use a single upload method per stage.
 

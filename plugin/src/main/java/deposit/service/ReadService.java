@@ -151,7 +151,6 @@ public final class ReadService extends BaseService {
     private static void exclusive(Map<String,Object> request,String a,String b) {if(request.containsKey(a)&&request.containsKey(b))throw ExceptionHandler.fail("VALIDATION_FAILED","Selectors are exclusive");}
     private void checkLive() {
         c.state.kernel.assertOpen();
-        if(System.currentTimeMillis()-c.state.kernel.startTime()>30_000)c.fail("CANCELLED","Read timeout exceeded");
     }
     private void checkRevision(String kind) {
         checkLive();
@@ -223,7 +222,7 @@ public final class ReadService extends BaseService {
             rows.add(project(kind,window.get(i)));
         }
         var meta=c.meta();
-        if(window.size()>size)meta.put("nextCursor",CursorCodec.encode(c,Json.map("scope",scope,"actor",c.actorId,"hash",hash,"revision",c.revision,"offset",offset+rows.size(),"expires",System.currentTimeMillis()+900_000L,"run",c.server.runId,"discovery",discoveryFingerprint,"administrative",administrativeMode())));
+        if(window.size()>size)meta.put("nextCursor",CursorCodec.encode(c,Json.map("scope",scope,"actor",c.actorId,"hash",hash,"revision",c.revision,"offset",offset+rows.size(),"run",c.server.runId,"discovery",discoveryFingerprint,"administrative",administrativeMode())));
         c.server.storagePoint("read-page-materialized");
         checkDiscoveryRevision(kind);
         return new DataRow(Json.map("items",rows),meta);

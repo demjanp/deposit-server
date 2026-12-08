@@ -115,7 +115,7 @@ public final class OperationalStore implements AutoCloseable {
         var settings = new org.sqlite.SQLiteConfig();
         if (!create) settings.resetOpenMode(org.sqlite.SQLiteOpenMode.CREATE);
         settings.enforceForeignKeys(true);
-        settings.setBusyTimeout(1000);
+        settings.setBusyTimeout(StorageAdmission.waitMillis(1000));
         settings.setSynchronous(org.sqlite.SQLiteConfig.SynchronousMode.FULL);
         return settings.createConnection("jdbc:sqlite:" + path);
     }
@@ -193,14 +193,20 @@ public final class OperationalStore implements AutoCloseable {
     @FunctionalInterface interface ConnectionOpener { Connection open() throws SQLException; }
 
     static Connection openWriter(ConnectionOpener opener) throws SQLException {
-        for (int attempt = 0; ; attempt++) {
+        return openWriter(opener, StorageAdmission.waitMillis(1000));
+    }
+
+    static Connection openWriter(ConnectionOpener opener, int waitMillis) throws SQLException {
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(waitMillis);
+        for (;;) {
             try {
                 return opener.open();
             } catch (SQLiteException busy) {
-                if (attempt == 2 || (busy.getResultCode().code & 0xff) != SQLiteErrorCode.SQLITE_BUSY.code)
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0 || (busy.getResultCode().code & 0xff) != SQLiteErrorCode.SQLITE_BUSY.code)
                     throw busy;
                 try {
-                    Thread.sleep(50L * (attempt + 1));
+                    java.util.concurrent.TimeUnit.NANOSECONDS.sleep(Math.min(50_000_000L, remaining));
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     var failure = new SQLException("Operational SQLite connection retry interrupted", interrupted);

@@ -209,23 +209,15 @@ public final class ResourceDownloadServer implements AutoCloseable {
         for (var read : activeReads) try { read.close(); } catch (IOException e) { LOG.log(System.Logger.Level.WARNING, "Unable to close active resource stream during shutdown"); }
         for (HttpExchange exchange : activeExchanges) BrowserHttpSupport.closeExchange(exchange);
         if (executor == null) return;
-        executor.shutdown(); if (awaitHandlers(30, TimeUnit.SECONDS)) return;
-        for (var read : activeReads) try { read.close(); } catch (IOException ignored) { }
-        for (HttpExchange exchange : activeExchanges) BrowserHttpSupport.closeExchange(exchange);
-        executor.shutdownNow(); if (awaitHandlers(30, TimeUnit.SECONDS)) return;
-        throw new IllegalStateException("Download handlers did not drain; resource storage remains open");
-    }
-
-    private boolean awaitHandlers(long timeout, TimeUnit unit) {
-        long deadline = System.nanoTime() + unit.toNanos(timeout);
-        synchronized (drainMonitor) {
-            while (!activeExchanges.isEmpty() || !activeReads.isEmpty()) {
-                long remaining = deadline - System.nanoTime(); if (remaining <= 0) return false;
-                try { TimeUnit.NANOSECONDS.timedWait(drainMonitor, remaining); }
-                catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
+        executor.shutdown();
+        try {
+            synchronized (drainMonitor) {
+                while (!activeExchanges.isEmpty() || !activeReads.isEmpty()) drainMonitor.wait();
             }
+            executor.awaitTermination(Long.MAX_VALUE, TimeUnit.NANOSECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while draining download handlers", e);
         }
-        try { return executor.awaitTermination(Math.max(1, deadline - System.nanoTime()), TimeUnit.NANOSECONDS); }
-        catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
     }
 }

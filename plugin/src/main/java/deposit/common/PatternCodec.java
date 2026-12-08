@@ -108,7 +108,7 @@ public final class PatternCodec {
     private static void validateStored(Collection<Map<String,Object>> definitions,Map<String,? extends Map<String,String>> schema,PackageWorkspace workspace){
         Map<String,String> tuples=workspace.map(),proposals=workspace.map();Set<String> matchingKeys=workspace.set();
         for(var definition:definitions){int mark=workspace.mark();try{
-            fields(definition,"objects");var roles=ValueCodec.map(definition.get("objects"));PackageWorkspace.requireNameKeys(roles);if(roles.isEmpty())fail("Pattern must contain objects");
+            fields(definition,"objects");var roles=ValueCodec.map(definition.get("objects"));if(roles.isEmpty())fail("Pattern must contain objects");
             Map<String,String> parents=workspace.map();Map<String,Long> roots=workspace.map();
             for(var entry:roles.entrySet()){String role=name(entry.getKey());if(parents.put(role,role)!=null)fail("Duplicate normalized Pattern Object name");}
             for(var entry:roles.entrySet()){
@@ -161,7 +161,7 @@ public final class PatternCodec {
     }
     private static void fields(Map<String,Object> map,String... names) {if(map==null)fail("Pattern must be a map");var allowed=Set.of(names);for(String key:map.keySet())if(!allowed.contains(key))fail("Unknown Pattern field: "+key);}
     private static String text(Object raw) {if(!(raw instanceof String))fail("Expected String");return (String)raw;}
-    private static String name(Object raw) {String name=Normalizer.normalize(text(raw).strip(),Normalizer.Form.NFC);if(name.isEmpty()||name.codePointCount(0,name.length())>255||name.codePoints().anyMatch(Character::isISOControl))fail("Invalid Pattern name");return name;}
+    private static String name(Object raw) {String name=Normalizer.normalize(text(raw).strip(),Normalizer.Form.NFC);if(name.isEmpty()||name.codePoints().anyMatch(Character::isISOControl))fail("Invalid Pattern name");return name;}
     private static boolean bool(Object raw) {if(!(raw instanceof Boolean))fail("Expected Boolean");return (Boolean)raw;}
     private static void fail(String message) {throw ExceptionHandler.fail("VALIDATION_FAILED",message);}
 }

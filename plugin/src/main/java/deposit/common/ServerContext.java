@@ -330,7 +330,7 @@ public final class ServerContext implements TransactionExecutionMonitor, org.neo
         return Map.of("transactions",transactionLifecycle.transactionCount(),"readers",currentDownloads==null?0:currentDownloads.activeReaderCount(),
             "handlers",currentDownloads==null?0:currentDownloads.activeHandlerCount());
     }
-    public void shutdown(){shutdown(30,TimeUnit.SECONDS);}
+    public void shutdown(){shutdown(-1,TimeUnit.NANOSECONDS);}
     void shutdown(long timeout,TimeUnit unit){
         closeAdmission();
         synchronized(shutdownMonitor){

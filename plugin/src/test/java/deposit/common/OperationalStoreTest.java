@@ -13,23 +13,23 @@ class OperationalStoreTest {
     @Test void busyWriterOpenCanRecover() throws SQLException {
         var attempts = new AtomicInteger();
         try (var connection = OperationalStore.openWriter(() -> {
-            if (attempts.incrementAndGet() < 3)
+            if (attempts.incrementAndGet() < 5)
                 throw new SQLiteException("Connection busy", SQLiteErrorCode.SQLITE_BUSY_RECOVERY);
             return DriverManager.getConnection("jdbc:sqlite::memory:");
         })) {
             assertFalse(connection.isClosed());
         }
-        assertEquals(3, attempts.get());
+        assertEquals(5, attempts.get());
     }
 
-    @Test void persistentBusyStopsAfterThreeAttempts() {
+    @Test void persistentBusyStopsAtConfiguredDeadline() {
         var attempts = new AtomicInteger();
         var busy = new SQLiteException("Connection busy", SQLiteErrorCode.SQLITE_BUSY);
         assertSame(busy, assertThrows(SQLiteException.class, () -> OperationalStore.openWriter(() -> {
             attempts.incrementAndGet();
             throw busy;
-        })));
-        assertEquals(3, attempts.get());
+        },0)));
+        assertEquals(1, attempts.get());
     }
 
     @Test void otherErrorsArePropagatedImmediately() {

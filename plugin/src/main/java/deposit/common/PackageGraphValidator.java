@@ -116,7 +116,7 @@ final class PackageGraphValidator {
         if(!kind.equals("DResource")&&!(row.get("namespaceId") instanceof String))throw new IOException("Missing source Namespace");
         for(String field:List.of("name","label")){
             boolean required=field.equals("name")?Set.of("Class","ClassDescriptor","Descriptor","Pattern","UserTool").contains(kind):Set.of("Relationship","ClassRelationship").contains(kind);
-            if(required||row.containsKey(field)){Object raw=row.get(field);if(!(raw instanceof String name)||name.isBlank()||name.codePointCount(0,name.length())>255||name.codePoints().anyMatch(Character::isISOControl)||!java.text.Normalizer.isNormalized(name,java.text.Normalizer.Form.NFC))throw new IOException("Invalid portable name/label");}
+            if(required||row.containsKey(field)){Object raw=row.get(field);if(!(raw instanceof String name)||name.isBlank()||name.codePoints().anyMatch(Character::isISOControl)||!java.text.Normalizer.isNormalized(name,java.text.Normalizer.Form.NFC))throw new IOException("Invalid portable name/label");}
         }
         if(kind.equals("UserTool")&&!(row.get("data") instanceof String))throw new IOException("Missing opaque User Tool data");
         if(row.containsKey("weight"))try{ValueCodec.normalize("Float",row.get("weight"));}catch(RuntimeException e){throw new IOException("Invalid relationship weight",e);}

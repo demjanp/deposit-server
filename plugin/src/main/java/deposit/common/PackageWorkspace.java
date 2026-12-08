@@ -115,7 +115,6 @@ final class PackageWorkspace implements AutoCloseable {
     }
     static String fingerprint(Object value){if(value instanceof PackageWorkspace.Text text)return text.fingerprint();if(!(value instanceof String s))throw new IllegalArgumentException("Expected String");try{var digest=MessageDigest.getInstance("SHA-256");for(int i=0;i<s.length();i++){char c=s.charAt(i);digest.update((byte)(c>>>8));digest.update((byte)c);}return "sha256-utf16:"+HexFormat.of().formatHex(digest.digest());}catch(NoSuchAlgorithmException e){throw new IllegalStateException(e);}}
     static Object materializeText(Object value){return value instanceof PackageWorkspace.Text text?text.materialize():value;}
-    static void requireNameKeys(Map<String,Object> map){if(map instanceof PackageWorkspace.TreeMapView view)try{for(long child=view.owner().number(view.at,FIRST_OFFSET);child!=0;child=view.owner().next(child))if(view.owner().number(child,OWNER_OFFSET)>510)throw ExceptionHandler.fail("VALIDATION_FAILED","Invalid Pattern name");}catch(IOException e){throw unchecked(e);}}
     static Map<String,Object> dictionary(Map<String,Object> map){
         if(!(map instanceof PackageWorkspace.TreeMapView view))return map;
         return view.dictionary();

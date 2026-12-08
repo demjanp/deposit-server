@@ -57,7 +57,7 @@ For bounded paths, give both limits:
 SELECT Specimen.Code WHERE Specimen-*1..3->Context
 ```
 
-The maximum path length is 10. Unbounded `*` is not supported.
+Explicit paths use caller-supplied positive hop bounds. Automatic connectivity defaults to `maxHops: 16`; pass a positive integer to change it.
 
 ## Aggregate and sort
 
@@ -86,6 +86,6 @@ Selected Objects must be connected by explicit relationship predicates or the qu
 
 ## Large results
 
-`deposit.get.query` streams results. Use `deposit.get.queryPage` for cursor paging. Pass the same query, parameters, and options when requesting the next page and supply the cursor from the previous response. The default page size is 200 and the maximum is 1,000. Cursors bind to the actor, Namespace, query, and revision. After a revision conflict, refresh and start a new page request.
+`deposit.get.query` streams results. Set `timeoutMs` to a positive number of milliseconds for a request deadline. The default `0` leaves the deadline unset. Use `deposit.get.queryPage` for cursor paging. Pass the same query, parameters, and options when requesting the next page and supply the cursor from the previous response. The default page size is 200 and the maximum is 1,000. Cursors bind to the actor, Namespace, query, and revision. After a revision conflict, refresh and start a new page request.
 
 See the [procedure reference](procedures.md) for exact procedure signatures and call templates.

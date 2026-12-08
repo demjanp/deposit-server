@@ -81,6 +81,8 @@ For remote access, configure a private Bolt interface and certificate-validating
 
 See [Download attachments in a browser](procedures.md#download-attachments-in-a-browser) for the sign-in and download workflow.
 
+Set the JVM property `deposit.storage.waitMillis` to override operational SQLite and storage-admission contention waits. The defaults are 1,000 milliseconds for SQLite, 500 for WAL metadata, 100 for the admission ledger, and zero for volume locks. A value of `0` disables the wait.
+
 ## Startup and backup notes
 
 Use `status`, `diagnose` and the server logs to inspect operation. `diagnose` includes local paths. Review it before sharing.

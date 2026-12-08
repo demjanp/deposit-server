@@ -103,7 +103,7 @@ public final class StorageManager implements AutoCloseable {
     @Override public void close() {
         worker.shutdown();
         try {
-            if (!worker.awaitTermination(10, TimeUnit.SECONDS)) throw new IllegalStateException("Resource maintenance did not stop");
+            worker.awaitTermination(Long.MAX_VALUE, TimeUnit.NANOSECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt(); throw new IllegalStateException("Resource shutdown interrupted", e);
         }

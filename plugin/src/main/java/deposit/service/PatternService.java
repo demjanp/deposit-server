@@ -32,7 +32,7 @@ public final class PatternService extends BaseService {
             SearchValues probe=probes.get(entry.getKey());
             boolean matchEmpty=Boolean.TRUE.equals(rules.getOrDefault("matchEmpty",spec.get("matchEmpty")));
             if(clazz!=null)try(var links=clazz.getRelationships(Direction.INCOMING,RelationshipType.withName("MEMBER_OF"))){for(var link:links){Node candidate=link.getStartNode();assertMatchingOpen();if(selected!=null&&!selected.contains(CoreRepository.id(candidate)))continue;if(probe!=null&&!valueMatch(candidate,probe,matchEmpty))continue;
-                if(domain.size()>=1000)c.fail("LIMIT_EXCEEDED","Pattern role exceeds 1000 candidates");domain.add(candidate);}}
+                domain.add(candidate);}}
             domain.sort(Comparator.comparing(CoreRepository::id));domains.put(entry.getKey(),domain);
         }
         for(String root:roles.keySet().stream().filter(k->Boolean.TRUE.equals(ValueCodec.map(roles.get(k)).get("root"))).sorted().toList()){
@@ -94,7 +94,7 @@ public final class PatternService extends BaseService {
     }
     private Map<String,Object> bindingResult(Map<String,Object> roles,Map<String,Node> assigned,String root){var ids=new TreeMap<String,String>();assigned.forEach((k,v)->ids.put(k,CoreRepository.id(v)));return Json.map("rootName",root,"bindings",ids);}
     private boolean hasEdge(Node a,Node b,String label){assertMatchingOpen();return repo.relationship(a,b,label)!=null;}
-    private void assertMatchingOpen(){c.state.kernel.assertOpen();if(System.currentTimeMillis()-c.state.kernel.startTime()>30_000)c.fail("CANCELLED","Pattern matching timeout exceeded");}
+    private void assertMatchingOpen(){c.state.kernel.assertOpen();}
     private void stable() {
         assertMatchingOpen();
         if(currentReadRevision("viewer")!=c.revision)c.fail("REVISION_CONFLICT","Revision changed during Pattern search");
@@ -146,6 +146,6 @@ public final class PatternService extends BaseService {
         Map<String,Object> p=request;long size=integer(p.getOrDefault("pageSize",200L));if(size<1||size>1000)c.fail("LIMIT_EXCEEDED","pageSize must be between 1 and 1000");long offset=0;String hash=Json.hash(Json.write(Json.map("pattern",CoreRepository.id(selected),"values",values,"rules",request.get("rules"))));
         if(p.containsKey("cursor")){var cursor=CursorCodec.decode(c,string(p.get("cursor")));if(!c.namespaceId.equals(cursor.get("scope"))||!c.actorId.equals(cursor.get("actor"))||!hash.equals(cursor.get("hash"))||((Number)cursor.get("revision")).longValue()!=c.revision)c.fail("REVISION_CONFLICT","Pattern cursor is stale or out of scope");offset=((Number)cursor.get("offset")).longValue();}
         var matches=bindings(selected,values,rules);
-        if(offset<0||offset>matches.size())c.fail("VALIDATION_FAILED","Invalid cursor offset");int end=(int)Math.min(matches.size(),offset+size);var data=Json.map("items",matches.subList((int)offset,end),"conflicts",List.of());var meta=c.meta();if(end<matches.size())meta.put("nextCursor",CursorCodec.encode(c,Json.map("scope",c.namespaceId,"actor",c.actorId,"hash",hash,"revision",c.revision,"offset",end,"expires",System.currentTimeMillis()+900_000L,"run",c.server.runId)));stable();return Stream.of(new DataRow(data,meta));
+        if(offset<0||offset>matches.size())c.fail("VALIDATION_FAILED","Invalid cursor offset");int end=(int)Math.min(matches.size(),offset+size);var data=Json.map("items",matches.subList((int)offset,end),"conflicts",List.of());var meta=c.meta();if(end<matches.size())meta.put("nextCursor",CursorCodec.encode(c,Json.map("scope",c.namespaceId,"actor",c.actorId,"hash",hash,"revision",c.revision,"offset",end,"run",c.server.runId)));stable();return Stream.of(new DataRow(data,meta));
     }
 }

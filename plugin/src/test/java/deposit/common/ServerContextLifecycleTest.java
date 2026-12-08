@@ -96,7 +96,7 @@ class ServerContextLifecycleTest {
         try {
             server.commit(tx);
             assertTrue(laterRelease.get(),"a failed release must not skip later cleanup callbacks");
-            assertThrows(IllegalStateException.class,()->server.shutdown(5,TimeUnit.MILLISECONDS));
+            assertThrows(IllegalStateException.class,server::shutdown);
             assertSame(state,server.transactionForTesting(903L),"failed cleanup remains part of the drain barrier");
         } finally {ServerContext.detach(database);}
     }

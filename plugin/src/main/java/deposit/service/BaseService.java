@@ -19,7 +19,7 @@ public abstract class BaseService {
     public static String string(Object value) {return StrictValues.string(value);}
     public static String name(Object value) {
         String s=Normalizer.normalize(string(value).strip(),Normalizer.Form.NFC);
-        if(s.isEmpty()||s.codePointCount(0,s.length())>255||s.codePoints().anyMatch(Character::isISOControl)) throw ExceptionHandler.fail("VALIDATION_FAILED","Invalid name");return s;
+        if(s.isEmpty()||s.codePoints().anyMatch(Character::isISOControl)) throw ExceptionHandler.fail("VALIDATION_FAILED","Invalid name");return s;
     }
     public static long integer(Object value) {return StrictValues.integer(value);}
     public static List<Double> position(Object value) {

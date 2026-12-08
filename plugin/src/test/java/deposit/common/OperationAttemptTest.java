@@ -444,10 +444,29 @@ class OperationAttemptTest {
         var scores=new ArrayList<Long>();
         for(Object row:(List<?>)first.get("rows"))scores.add((Long)ValueCodec.map(ValueCodec.map(row).get("values")).get("score"));
         assertEquals(List.of(9L,7L),scores);
-        params.put("options",Map.of("pageSize",2L,"cursor",first.get("nextCursor")));
+        params.put("options",Map.of("pageSize",2L,"cursor",first.get("nextCursor"),"maxHops",16L));
         var second=ValueCodec.map(cypher(actor.control,page,params).get("data"));
         assertEquals(2L,ValueCodec.map(ValueCodec.map(((List<?>)second.get("rows")).getFirst()).get("values")).get("score"));
         assertNull(second.get("nextCursor"));
+        for(long previousTimeout:List.of(0L,30_000L)) {
+            try(var tx=database.beginTransaction(KernelTransaction.Type.EXPLICIT,LoginContext.AUTH_DISABLED,actor.control.info())) {
+                var context=new RequestContext(tx,Map.of("token",actor.token));
+                var oldCursor=CursorCodec.decode(context,(String)first.get("nextCursor"));
+                oldCursor.put("offset",1L);
+                if(previousTimeout>0)oldCursor.put("expires",1L);
+                oldCursor.put("hash",Json.hash(Json.write(Json.map("query",query,"parameters",Map.of(),"maxHops",3L,"timeoutMs",previousTimeout))));
+                params.put("options",Map.of("pageSize",1L,"cursor",CursorCodec.encode(context,oldCursor)));
+            }
+            var continued=ValueCodec.map(cypher(actor.control,page,params).get("data"));
+            assertEquals(7L,ValueCodec.map(ValueCodec.map(((List<?>)continued.get("rows")).getFirst()).get("values")).get("score"));
+            params.put("options",Map.of("pageSize",1L,"cursor",continued.get("nextCursor"),"maxHops",3L));
+            var last=ValueCodec.map(cypher(actor.control,page,params).get("data"));
+            assertEquals(second.get("rows"),last.get("rows"));
+            assertNull(last.get("nextCursor"));
+        }
+        params.put("options",Map.of("pageSize",2L,"timeoutMs",45_000L,"maxHops",15L));
+        assertEquals(2,((List<?>)ValueCodec.map(cypher(actor.control,page,params).get("data")).get("rows")).size());
+        params.put("options",Map.of("pageSize",2L,"cursor",first.get("nextCursor")));
         params.put("query","SELECT QueryFixture.Score");
         assertTrue(assertThrows(RuntimeException.class,()->cypher(actor.control,page,params))
             .getMessage().contains("VALIDATION_FAILED"));

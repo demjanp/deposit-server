@@ -157,9 +157,15 @@ final class TransactionLifecycle {
         long deadline = System.nanoTime() + unit.toNanos(timeout);
         synchronized (drainMonitor) {
             while (!transactions.isEmpty()) {
-                long remaining = deadline - System.nanoTime();
-                if (remaining <= 0) return false;
-                try { TimeUnit.NANOSECONDS.timedWait(drainMonitor, remaining); }
+                if (transactions.values().stream().anyMatch(state -> state.completionFailure != null)) return false;
+                try {
+                    if (timeout < 0) drainMonitor.wait();
+                    else {
+                        long remaining = deadline - System.nanoTime();
+                        if (remaining <= 0) return false;
+                        TimeUnit.NANOSECONDS.timedWait(drainMonitor, remaining);
+                    }
+                }
                 catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
             }
         }

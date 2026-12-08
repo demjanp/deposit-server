@@ -74,13 +74,13 @@ class CsvTableFormatTest {
         assertEquals(Map.of("amount",true,"note",true),ValueCodec.map(row.get("presence")));
     }
 
-    @Test void diagnosticsCapRetainsExactBoundaryAndFirstAndLastPayloads()throws Exception{
+    @Test void diagnosticsRetainEveryRowIncludingBeyondThePreviousCap()throws Exception{
         for(int errors:List.of(999,1000,1001)){
             Path source=temp.resolve("errors-"+errors+".csv"),staged=temp.resolve("errors-"+errors+".json");
             StringBuilder csv=new StringBuilder("amount\r\n");for(int i=1;i<=errors;i++)csv.append("bad-").append(i).append("\r\n");Files.writeString(source,csv);
             var parsed=CsvTableFormat.read(source,staged,',',1,Map.of("amount","Integer"),Map.of(),".",()->{});
-            List<?> diagnostics=(List<?>)parsed.get("diagnostics");assertEquals(Math.min(errors,1000),diagnostics.size());assertEquals(errors>1000,parsed.get("diagnosticsTruncated"));assertFalse((Boolean)parsed.get("valid"));
-            Map<String,Object> first=ValueCodec.map(diagnostics.getFirst()),last=ValueCodec.map(diagnostics.getLast());assertEquals("1",first.get("rowId"));assertEquals("amount",first.get("column"));assertEquals("CELL_CONVERSION",first.get("code"));assertEquals(Integer.toString(Math.min(errors,1000)),last.get("rowId"));assertEquals("amount",last.get("column"));assertEquals("CELL_CONVERSION",last.get("code"));
+            List<?> diagnostics=(List<?>)parsed.get("diagnostics");assertEquals(errors,diagnostics.size());assertEquals(false,parsed.get("diagnosticsTruncated"));assertFalse((Boolean)parsed.get("valid"));
+            Map<String,Object> first=ValueCodec.map(diagnostics.getFirst()),last=ValueCodec.map(diagnostics.getLast());assertEquals("1",first.get("rowId"));assertEquals("amount",first.get("column"));assertEquals("CELL_CONVERSION",first.get("code"));assertEquals(Integer.toString(errors),last.get("rowId"));assertEquals("amount",last.get("column"));assertEquals("CELL_CONVERSION",last.get("code"));
             if(errors==999){Map<String,Object> row=rows(staged).getFirst();assertEquals("bad-1",ValueCodec.map(row.get("values")).get("amount"));assertEquals(Boolean.TRUE,ValueCodec.map(row.get("presence")).get("amount"));}
         }
     }

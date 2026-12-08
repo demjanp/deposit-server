@@ -60,7 +60,7 @@ final class ExchangeSnapshot {
     }
     private Set<String> identitySet(){return Collections.newSetFromMap(records.<Boolean>index());}
     private List<Map<String,Object>> selected(Map<String,Object> graph,String category,java.util.function.Predicate<Map<String,Object>> include){for(Object raw:(List<?>)graph.get(category)){var row=ValueCodec.map(raw);if(include.test(row))stage("selected-"+category,row);}return records.list("selected-"+category);}
-    Map<String,Object> subgraph(Map<String,Object> graph,List<?> rawRoots,int maxHops,boolean rootBoundary){
+    Map<String,Object> subgraph(Map<String,Object> graph,List<?> rawRoots,long maxHops,boolean rootBoundary){
         Set<String> roots=identitySet();for(Object raw:rawRoots)roots.add(RequestContext.uuid(raw));if(roots.isEmpty())c.fail("VALIDATION_FAILED","Subgraph exports require roots");
         Map<String,Map<String,Object>> byId=records.index();for(Object raw:(List<?>)graph.get("objects")){var object=ValueCodec.map(raw);byId.put((String)object.get("id"),object);}for(String root:roots)if(!byId.containsKey(root))c.fail("NOT_FOUND","Root Object not found");
         Set<String> rootClasses=identitySet(),selected=identitySet();for(String root:roots){rootClasses.add((String)byId.get(root).get("classId"));selected.add(root);stage("traversal",Json.map("id",root,"depth",0L));}

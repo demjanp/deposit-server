@@ -101,17 +101,25 @@ public final class StorageAdmission implements AutoCloseable {
         }
     }
 
+    static int waitMillis(int defaultMillis) {
+        int value = Integer.parseInt(System.getProperty("deposit.storage.waitMillis", Integer.toString(defaultMillis)));
+        if (value < 0) throw new IllegalArgumentException("deposit.storage.waitMillis must be nonnegative");
+        return value;
+    }
+
     private static long checkpointGrowth(Path wal) throws IOException {
-        for (int retry = 0; ; retry++) {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMillis(500));
+        for (;;) {
             try {
                 return Files.size(wal);
             } catch (NoSuchFileException absent) {
                 return 0;
             } catch (AccessDeniedException denied) {
                 // Windows can briefly deny a WAL attribute read. Retry before any SQLite write.
-                if (retry == 10) throw denied;
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) throw denied;
                 try {
-                    Thread.sleep(50);
+                    TimeUnit.NANOSECONDS.sleep(Math.min(TimeUnit.MILLISECONDS.toNanos(50), remaining));
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     throw new StoragePressureException("Storage admission was interrupted");
@@ -296,11 +304,27 @@ public final class StorageAdmission implements AutoCloseable {
     }
     private static long addExact(long left,long right){try{return Math.addExact(left,right);}catch(ArithmeticException e){throw new StoragePressureException("Storage commitment is not representable");}}
     private static List<String> sorted(java.util.Collection<String> ids){return ids.stream().sorted().toList();}
-    private void withLocks(List<String> ids,IoAction action)throws IOException {var locks=ids.stream().map(id->volumeLocks.computeIfAbsent(id,k->new ReentrantLock())).toList();var acquired=new ArrayList<ReentrantLock>();try{for(ReentrantLock lock:locks){if(!lock.tryLock())throw new StoragePressureException("Storage admission is busy");acquired.add(lock);}action.run();}finally{for(int i=acquired.size()-1;i>=0;i--)acquired.get(i).unlock();}}
-    /** Briefly queue for bookkeeping and fail fast if the ledger stays busy. */
+    private void withLocks(List<String> ids,IoAction action)throws IOException {
+        var acquired=new ArrayList<ReentrantLock>();
+        long deadline=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(waitMillis(0));
+        try {
+            for(String id:ids) {
+                var lock=volumeLocks.computeIfAbsent(id,key->new ReentrantLock());
+                if(!lock.tryLock(Math.max(0,deadline-System.nanoTime()),TimeUnit.NANOSECONDS))
+                    throw new StoragePressureException("Storage admission is busy");
+                acquired.add(lock);
+            }
+            action.run();
+        } catch(InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new StoragePressureException("Storage admission was interrupted");
+        } finally {
+            for(int i=acquired.size()-1;i>=0;i--)acquired.get(i).unlock();
+        }
+    }
     private void lockForAdmission(){
         try {
-            if(!stateLock.tryLock(100,TimeUnit.MILLISECONDS))throw new StoragePressureException("Storage admission is busy");
+            if(!stateLock.tryLock(waitMillis(100),TimeUnit.MILLISECONDS))throw new StoragePressureException("Storage admission is busy");
         }catch(InterruptedException interrupted){
             Thread.currentThread().interrupt();
             throw new StoragePressureException("Storage admission was interrupted");

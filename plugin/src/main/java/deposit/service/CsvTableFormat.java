@@ -11,22 +11,22 @@ import java.util.function.Function;
 final class CsvTableFormat {
     private CsvTableFormat() {}
 
-    static Map<String,Object> read(Path file,Path destination,char delimiter,int headerRow,Map<String,Object> typeMap,Map<String,Object> formats,String decimal,Runnable check)throws IOException{
+    static Map<String,Object> read(Path file,Path destination,char delimiter,long headerRow,Map<String,Object> typeMap,Map<String,Object> formats,String decimal,Runnable check)throws IOException{
         return read(Files.newInputStream(file),destination,delimiter,headerRow,typeMap,formats,decimal,check,
             path->Files.newOutputStream(path,StandardOpenOption.CREATE_NEW));
     }
 
-    static Map<String,Object> read(InputStream source,Path destination,char delimiter,int headerRow,Map<String,Object> typeMap,Map<String,Object> formats,String decimal,Runnable check,TabularJsonWriter.Target target)throws IOException{
+    static Map<String,Object> read(InputStream source,Path destination,char delimiter,long headerRow,Map<String,Object> typeMap,Map<String,Object> formats,String decimal,Runnable check,TabularJsonWriter.Target target)throws IOException{
         var decoder=StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT);
         try(var input=new PushbackReader(new BufferedReader(new InputStreamReader(source,decoder)),1);var output=new BufferedWriter(new OutputStreamWriter(target.open(destination),StandardCharsets.UTF_8))){
-            int first=input.read();if(first!=0xfeff&&first!=-1)input.unread(first);List<String> header=null;for(int i=1;i<=headerRow;i++){header=readRecord(input,delimiter);if(header==null)throw ExceptionHandler.fail("VALIDATION_FAILED","Header row is missing");}
+            int first=input.read();if(first!=0xfeff&&first!=-1)input.unread(first);List<String> header=null;for(long i=0;i<headerRow;i++){header=readRecord(input,delimiter);if(header==null)throw ExceptionHandler.fail("VALIDATION_FAILED","Header row is missing");}
             List<String> names=header;Set<String> unique=new HashSet<>();List<Map<String,Object>> columns=new ArrayList<>();for(String name:names)columns.add(TabularPolicy.projectHeader(name,unique,typeMap));
             TabularPolicy.validateOptions(names,typeMap,formats);
             TabularJsonWriter.header(output,columns);TabularDiagnostics diagnostics=new TabularDiagnostics();boolean valid=true;long rowId=0;List<String> record;boolean firstRow=true;
             while((record=readRecord(input,delimiter))!=null){check.run();if(record.size()==1&&record.getFirst().isEmpty())record=new ArrayList<>(Collections.nCopies(names.size(),""));if(record.size()!=names.size())throw ExceptionHandler.fail("VALIDATION_FAILED","CSV record field count differs from header");rowId++;Map<String,Object> values=new LinkedHashMap<>(),presence=new LinkedHashMap<>();for(int j=0;j<names.size();j++){String name=names.get(j),cell=record.get(j),type=(String)columns.get(j).get("type");presence.put(name,true);try{values.put(name,cell.isEmpty()?"":TabularValueCodec.parseCell(type,cell,decimal,formats.get(name)));}catch(RuntimeException ex){values.put(name,cell);valid=false;diagnostics.add("CELL_CONVERSION",Long.toString(rowId),name,"Cell cannot be parsed as "+type);}}
                 TabularJsonWriter.row(output,firstRow,Long.toString(rowId),values,presence);firstRow=false;
             }
-            TabularJsonWriter.footer(output,rowId,valid);return Json.map("columns",columns,"rowCount",rowId,"valid",valid,"diagnostics",diagnostics.items(),"diagnosticsTruncated",diagnostics.truncated());
+            TabularJsonWriter.footer(output,rowId,valid);return Json.map("columns",columns,"rowCount",rowId,"valid",valid,"diagnostics",diagnostics.items(),"diagnosticsTruncated",false);
         }catch(CharacterCodingException ex){throw new IOException("Invalid UTF-8",ex);}
     }
 

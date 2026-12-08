@@ -68,7 +68,7 @@ public final class HistoryCodec {
             var m=entry.getValue();String kind=(String)m.get("kind");if(!KINDS.contains(kind)||!entry.getKey().equals(key(m)))invalid("Invalid historical image identity");
             shape(m,kind);
             if(!Objects.equals(namespace,m.get("namespaceId")))invalid("Historical image escaped Namespace");
-            if(m.containsKey("name")){Object name=m.get("name");if(!(name instanceof String s)||s.isBlank()||s.codePointCount(0,s.length())>255||s.codePoints().anyMatch(Character::isISOControl))invalid("Invalid historical name");
+            if(m.containsKey("name")){Object name=m.get("name");if(!(name instanceof String s)||s.isBlank()||s.codePoints().anyMatch(Character::isISOControl))invalid("Invalid historical name");
                 String owner=Objects.toString(m.get("objectId"),Objects.toString(m.get("classId"),""));if(!names.add(kind+"/"+owner+"/"+name))invalid("Duplicate historical name");}
             switch(kind){
                 case "Membership"->{requires(state,m.get("objectId"),"Object");requires(state,m.get("classId"),"Class");if(memberships.put((String)m.get("objectId"),(String)m.get("classId"))!=null)invalid("Multiple historical memberships");}

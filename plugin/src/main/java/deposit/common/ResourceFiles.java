@@ -71,10 +71,11 @@ public final class ResourceFiles {
         if(!(input instanceof String s)||!s.matches("[a-fA-F0-9]{64}"))throw ExceptionHandler.fail("VALIDATION_FAILED","SHA-256 must have 64 hexadecimal characters");return ((String)input).toLowerCase(Locale.ROOT);
     }
     public static String filename(String input,String hash) {
-        String s=input.replaceAll("[^a-zA-Z0-9.\\-]","_");s=s.substring(0,Math.min(120,s.length()));if(s.isEmpty())s="resource";
+        String s=input.replaceAll("[^a-zA-Z0-9.\\-]","_");if(s.isEmpty())s="resource";
         String generated=generate(s,hash),first=generated.split("\\.",2)[0];
-        if(first.matches("(?i)CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]"))generated=generate("_"+s.substring(0,Math.min(119,s.length())),hash);
-        return generated;
+        if(first.matches("(?i)CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]"))generated=generate("_"+s,hash);
+        // The on-disk component must fit NTFS even when the display name is longer.
+        return generated.length()<=255?generated:"resource-"+hash;
     }
     private static String generate(String s,String hash) {int dot=s.lastIndexOf('.');return dot>0&&dot<s.length()-1?s.substring(0,dot)+"-"+hash+s.substring(dot):s+"-"+hash;}
     public void append(String location,long offset,byte[] bytes)throws IOException {

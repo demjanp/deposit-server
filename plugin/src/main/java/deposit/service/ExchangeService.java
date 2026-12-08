@@ -26,7 +26,7 @@ public final class ExchangeService extends BaseService {
         fields(options,"maxHops","rootClassBoundary","includeHistory");
         long hops=integer(options.getOrDefault("maxHops",3L));
         Object boundary=options.getOrDefault("rootClassBoundary",true);
-        if(hops<0||hops>10||!(boundary instanceof Boolean)
+        if(hops<0||!(boundary instanceof Boolean)
                 ||options.containsKey("includeHistory")&&!(options.get("includeHistory") instanceof Boolean))
             throw ExceptionHandler.fail("VALIDATION_FAILED","Invalid export options");
         if(value==null) {
@@ -36,10 +36,6 @@ public final class ExchangeService extends BaseService {
         }
         if(!(value instanceof List<?> roots)||roots.isEmpty())
             throw ExceptionHandler.fail("VALIDATION_FAILED","Explicit export roots must be a nonempty list");
-        // A UUID contributes at most 39 encoded bytes. Leave room for the two
-        // request envelopes, operation identity and constant-size traversal options.
-        if(roots.size()>(1_048_576-1024)/39)
-            throw ExceptionHandler.fail("LIMIT_EXCEEDED","Explicit export selector exceeds request budget");
         for(Object root:roots)RequestContext.uuid(root);
         if(Boolean.TRUE.equals(options.get("includeHistory")))
             throw ExceptionHandler.fail("VALIDATION_FAILED","Only a whole-Namespace export can include history");
@@ -72,7 +68,7 @@ public final class ExchangeService extends BaseService {
                 var manifest=ValueCodec.map(full.get("manifest"));
                 var graph=ValueCodec.map(full.get("graph"));
                 if(!whole) {
-                    var filtered=assembly.subgraph(graph,roots,(int)hops,rootBoundary);
+                    var filtered=assembly.subgraph(graph,roots,hops,rootBoundary);
                     graph=ValueCodec.map(filtered.get("graph"));
                     manifest.put("rootIds",roots);
                     manifest.put("maxHops",hops);

@@ -86,8 +86,8 @@ class TabularXlsxStreamingTest {
         for(int errors:List.of(999,1000,1001)){
             Path source=temp.resolve("bad-cells-"+errors+".xlsx"),output=temp.resolve("bad-cells-"+errors+".json");writeDiagnosticWorkbook(source,errors);
             var parsed=XlsxTableReader.parseXlsx(source,output,Map.of("sheet","Rows"),1,Map.of("amount","Integer"),Map.of(),".",()->{});
-            List<?> diagnostics=(List<?>)parsed.get("diagnostics");assertEquals(Math.min(errors,1000),diagnostics.size());assertEquals(errors>1000,parsed.get("diagnosticsTruncated"));assertFalse((Boolean)parsed.get("valid"));
-            Map<String,Object> first=ValueCodec.map(diagnostics.getFirst()),last=ValueCodec.map(diagnostics.getLast());assertEquals("1",first.get("rowId"));assertEquals("amount",first.get("column"));assertEquals("CELL_CONVERSION",first.get("code"));assertEquals(Integer.toString(Math.min(errors,1000)),last.get("rowId"));assertEquals("amount",last.get("column"));assertEquals("CELL_CONVERSION",last.get("code"));
+            List<?> diagnostics=(List<?>)parsed.get("diagnostics");assertEquals(errors,diagnostics.size());assertEquals(false,parsed.get("diagnosticsTruncated"));assertFalse((Boolean)parsed.get("valid"));
+            Map<String,Object> first=ValueCodec.map(diagnostics.getFirst()),last=ValueCodec.map(diagnostics.getLast());assertEquals("1",first.get("rowId"));assertEquals("amount",first.get("column"));assertEquals("CELL_CONVERSION",first.get("code"));assertEquals(Integer.toString(errors),last.get("rowId"));assertEquals("amount",last.get("column"));assertEquals("CELL_CONVERSION",last.get("code"));
             if(errors==999){try(Json.ArrayReader rows=new Json.ArrayReader(output,"rows")){Map<String,Object> row=rows.next();assertEquals("bad-1",ValueCodec.map(row.get("values")).get("amount"));assertEquals(Boolean.TRUE,ValueCodec.map(row.get("presence")).get("amount"));}}
         }
     }

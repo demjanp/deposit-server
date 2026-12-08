@@ -14,9 +14,11 @@ import org.neo4j.graphdb.Node;
 
 /** Authenticated, revision-bound query lifetime; repository owns the graph cursor. */
 public final class GetQueryService extends BaseService {
+    private static final long DEFAULT_MAX_HOPS=16L;
+    private static final long PREVIOUS_DEFAULT_MAX_HOPS=3L;
     private static final ScheduledThreadPoolExecutor DEADLINES;
     static {DEADLINES=new ScheduledThreadPoolExecutor(1,r->{Thread t=new Thread(r,"deposit-query-deadlines");t.setDaemon(true);return t;});DEADLINES.setRemoveOnCancelPolicy(true);}
-    private long deadline;
+    private long started, timeoutNanos;
     private final AtomicBoolean expired=new AtomicBoolean();
     private ScheduledFuture<?> timer;
     private QueryTranslator.QueryPlan plan;
@@ -25,7 +27,7 @@ public final class GetQueryService extends BaseService {
     public GetQueryService(RequestContext c){super(c);}
 
     private void checkLive() {
-        if(expired.get()||System.nanoTime()>deadline)c.fail("LIMIT_EXCEEDED","Query timeout exceeded");
+        if(expired.get()||(timeoutNanos>0&&System.nanoTime()-started>=timeoutNanos))c.fail("LIMIT_EXCEEDED","Query timeout exceeded");
         c.state.kernel.assertOpen();
     }
     private void checkQueryRevision() {
@@ -41,10 +43,11 @@ public final class GetQueryService extends BaseService {
             c.fail("REVISION_CONFLICT","Revision changed during query export");
     }
     private void prepare(Map<String,Object> request) {
-        long timeout=integer(request.getOrDefault("timeoutMs",30000L)),hops=integer(request.getOrDefault("maxHops",3L));
-        if(timeout<1||timeout>30000||hops<1||hops>3)c.fail("LIMIT_EXCEEDED","Invalid timeoutMs or automatic maxHops");
-        deadline=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(timeout);
-        timer=DEADLINES.schedule(()->{expired.set(true);c.tx.terminate();},timeout,TimeUnit.MILLISECONDS);
+        long timeout=integer(request.getOrDefault("timeoutMs",0L)),hops=integer(request.getOrDefault("maxHops",DEFAULT_MAX_HOPS));
+        if(timeout<0||hops<1||hops>Integer.MAX_VALUE)c.fail("VALIDATION_FAILED","Invalid timeoutMs or automatic maxHops");
+        started=System.nanoTime();
+        timeoutNanos=TimeUnit.MILLISECONDS.toNanos(timeout);
+        if(timeout>0)timer=DEADLINES.schedule(()->{expired.set(true);c.tx.terminate();},timeout,TimeUnit.MILLISECONDS);
         try {
             repository=new GetQueryRepository(c);
             var parsed=QueryParser.parse(string(request.get("query")),this::checkLive);
@@ -52,11 +55,15 @@ public final class GetQueryService extends BaseService {
                 request.containsKey("parameters")?ValueCodec.map(request.get("parameters")):Map.of(),this::checkLive);
             checkLive();
         } catch(RuntimeException failure) {
-            timer.cancel(false);
+            cancelTimer();
             if(expired.get())c.fail("LIMIT_EXCEEDED","Query timeout exceeded");
             throw failure;
         }
     }
+    private void cancelTimer() {
+        if(timer!=null)timer.cancel(false);
+    }
+
     private Stream<Row> execute(long offset) {
         return new QueryExecution(plan,this::checkLive).execute(repository.execute(plan.executionPlan(),this::checkLive),offset);
     }
@@ -100,37 +107,51 @@ public final class GetQueryService extends BaseService {
                 }
             },false).onClose(()->{
                 try {source.close();checkQueryRevision();}
-                finally {timer.cancel(false);}
+                finally {cancelTimer();}
             });
         } catch(RuntimeException failure) {
-            timer.cancel(false);
+            cancelTimer();
             if(expired.get())c.fail("LIMIT_EXCEEDED","Query timeout exceeded");
             throw failure;
         }
+    }
+    private static boolean matchesQueryCursor(Map<String,Object> query,Map<String,Object> cursor,boolean allowPreviousTimeout) {
+        Object hash=cursor.get("hash");
+        if(Json.hash(Json.write(query)).equals(hash))return true;
+        if(!allowPreviousTimeout||!cursor.containsKey("expires"))return false;
+        var previous=new LinkedHashMap<>(query);
+        previous.put("timeoutMs",30_000L);
+        return Json.hash(Json.write(previous)).equals(hash);
     }
     public DataRow getQueryPage(Map<String,Object> request){return getQueryPage(request,null);}
     DataRow getQueryPage(Map<String,Object> request,Long pinnedRevision) {
         startRead(request,true,pinnedRevision);
         long size=integer(request.getOrDefault("pageSize",200L));
         if(size<1||size>1000)c.fail("LIMIT_EXCEEDED","pageSize must be between 1 and 1000");
-        var logical=new LinkedHashMap<>(request);
+        var logical=Json.map("parameters",Map.of(),"maxHops",DEFAULT_MAX_HOPS,"timeoutMs",0L);
+        logical.putAll(request);
         logical.remove("pageSize");
         logical.remove("cursor");
-        logical.putIfAbsent("parameters",Map.of());
-        logical.putIfAbsent("maxHops",3L);
-        logical.putIfAbsent("timeoutMs",30000L);
-        String hash=Json.hash(Json.write(logical));
         long offset=0;
         if(request.containsKey("cursor")) {
             var cursor=CursorCodec.decode(c,string(request.get("cursor")));
             if(!c.namespaceId.equals(cursor.get("scope")))c.fail("SCOPE_MISMATCH","Cursor belongs to another Namespace");
             if(!c.actorId.equals(cursor.get("actor")))c.fail("VALIDATION_FAILED","Cursor belongs to another actor");
             if(((Number)cursor.get("revision")).longValue()!=c.revision)c.fail("REVISION_CONFLICT","Cursor revision changed");
-            if(!hash.equals(cursor.get("hash")))c.fail("VALIDATION_FAILED","Cursor does not match query");
+            boolean allowPreviousTimeout=!request.containsKey("timeoutMs");
+            if(!matchesQueryCursor(logical,cursor,allowPreviousTimeout)) {
+                if(request.containsKey("maxHops"))
+                    c.fail("VALIDATION_FAILED","Cursor does not match query");
+                // Continue older pages with the hop bound used to compute their offset.
+                logical.put("maxHops",PREVIOUS_DEFAULT_MAX_HOPS);
+                if(!matchesQueryCursor(logical,cursor,allowPreviousTimeout))
+                    c.fail("VALIDATION_FAILED","Cursor does not match query");
+            }
             offset=((Number)cursor.get("offset")).longValue();
             if(offset<0)c.fail("VALIDATION_FAILED","Invalid cursor offset");
         }
-        prepare(request);
+        String hash=Json.hash(Json.write(logical));
+        prepare(logical);
         try {
             var rows=new ArrayList<Map<String,Object>>();
             boolean more;
@@ -144,7 +165,7 @@ public final class GetQueryService extends BaseService {
             }
             var meta=c.meta();
             if(more)meta.put("nextCursor",CursorCodec.encode(c,Json.map("scope",c.namespaceId,"actor",c.actorId,"hash",hash,
-                "revision",c.revision,"offset",offset+rows.size(),"expires",System.currentTimeMillis()+900000L)));
+                "revision",c.revision,"offset",offset+rows.size())));
             var data=Json.map("columns",plan.columns(),"rows",rows);
             checkQueryRevision();
             return new DataRow(data,meta);
@@ -152,7 +173,7 @@ public final class GetQueryService extends BaseService {
             if(expired.get())c.fail("LIMIT_EXCEEDED","Query timeout exceeded");
             throw failure;
         } finally {
-            timer.cancel(false);
+            cancelTimer();
         }
     }
 }

@@ -49,7 +49,7 @@ public final class QueryParser {
     private Expr combine(String op,List<Expr> items,int from,int to){if(to-from==1)return items.get(from);int middle=(from+to)/2;return new Logic(op,combine(op,items,from,middle),combine(op,items,middle,to));}
     private Expr not(){if(++depth>128)throw limit();try{if(take("NOT"))return new Logic("NOT",not(),null);if(take("(")){Expr e=or();expect(")");return e;}return predicate();}finally{depth--;}}
     private Expr predicate(){Ref ref=ref();if(ref.field==null&&(is("-")||is("<-"))){boolean incoming=take("<-");if(!incoming)expect("-");String label=null;if(peek().kind.equals("id")||peek().kind.equals("name"))label=name();int min=1,max=1;
-            if(take("*")){min=hop();expect("..");max=hop();if(min<1||max<min||max>10)throw invalid("Path bounds must be 1..10");}
+            if(take("*")){min=hop();expect("..");max=hop();if(min<1||max<min)throw invalid("Path bounds must be positive and ordered");}
             boolean outgoing=take("->");if(!outgoing)expect("-");if(incoming&&outgoing)throw invalid("Invalid relationship direction");return new Relation(ref.object,name(),label,min,max,incoming?-1:outgoing?1:0);}
         if(take("IS")){boolean neg=take("NOT");String op=take("NULL")?"NULL":take("MISSING")?"MISSING":null;if(op==null)throw invalid("Expected NULL or MISSING");return new Predicate(ref,"IS "+(neg?"NOT ":"")+op,null);}
         String op=next().text;if(!Set.of("=","<>","!=",">",">=","<","<=","IN").contains(op))throw invalid("Expected comparison");return new Predicate(ref,op,value());}
