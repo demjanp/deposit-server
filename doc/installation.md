@@ -21,6 +21,23 @@ This distribution uses Neo4j Community 2026.05.0, Temurin JDK 21.0.12.1+1, and C
 
 Setup copies the plugins, selects Cypher 25, and configures Bolt and the Deposit download listener on loopback. Neo4j HTTP and HTTPS are disabled. The launcher records the installation paths and mode in `deposit.install.json` in the extracted Deposit directory.
 
+## Managed desktop installation
+
+Choose a data directory whose full path, including every parent folder, uses only ASCII characters. Spaces are allowed. Neo4j 2026.05.0 can turn non-ASCII characters into directory separators, so managed setup rejects these paths before writing any files. This restriction applies only to the data directory path.
+
+For a bundled runtime, run setup as the Windows user who will use the desktop. Use fresh extracted binaries and a separate empty directory or the complete data directory from an earlier managed setup. For example, from the distribution directory run
+
+```bat
+deposit.bat setup-managed "C:\Apps\Deposit\neo4j" "C:\Apps\Deposit\jdk" "C:\Deposit Data" 7687
+deposit.bat start
+```
+
+Setup generates the initial Neo4j password once using the same protected password initializer as `init-password`. Skip the interactive step. The driver user is `neo4j`. The current user's Windows DPAPI protects the password in `neo4j.dpapi` in the private root. Deposit administrator bootstrap and sign-in are separate. The optional Bolt port defaults to 7687 for a new root. Omitting it on reuse preserves the previous port. To change it for a stopped managed process, use e.g. `deposit.bat start 7688`.
+
+Before updating or uninstalling, drain the owned instance with `deposit.bat stop` and remove its service if registered. Preserve the whole root at its selected location, including `data` with both databases and transaction logs, `resources`, `secrets`, `exports`, credentials, both configuration files and `deposit.install.json`. Run `setup-managed` from the new binaries with the same root and Windows profile. The launcher checks compatibility and recreates the executable paths and service identity. Use the original managed root as a unit. If it is incomplete or incompatible, recover a matching backup before retrying. Keep ordinary standalone installations on their own setup path.
+
+Only one updated Deposit DBMS can run per Windows machine across services, users, homes and ports. The runtime holds the Windows global mutex through shutdown. Older installations lack this protection. Check for an existing server first. For discovery, match the Java home argument or Windows service executable to the recorded Neo4j home, then match the configured Bolt listener in `conf/neo4j.conf` to its actual process ID. Confirm server identity through authenticated discovery. A port alone cannot establish ownership. Startup waits for Deposit initialization. Inspect Neo4j logs if it fails. A dedicated service account needs access to resolve each parent directory of the runtime and data paths. Use a service-accessible location for service mode.
+
 ## Update an existing installation
 
 Extract the new Deposit ZIP into a separate directory and run `deposit.bat setup` from there with the existing Neo4j home. Setup keeps the existing data and export paths, ports, configuration, and secrets. Use the Java home for that installation and skip `init-password`.

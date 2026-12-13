@@ -58,7 +58,7 @@ public final class OperationalStore implements AutoCloseable {
                         return null;
                     });
                 }
-                verifyBinding(storeId);
+                verifyBinding(anchor,storeId);
                 upgradeCompactResults();
                 try (var statement = anchor.createStatement();
                      var rows = statement.executeQuery("PRAGMA journal_mode=WAL")) {
@@ -165,7 +165,7 @@ public final class OperationalStore implements AutoCloseable {
         }
     }
 
-    private void verifyBinding(StoreId store) throws SQLException, IOException {
+    static void verifyBinding(Connection anchor,StoreId store) throws SQLException, IOException {
         try (var statement = anchor.createStatement(); var rows = statement.executeQuery("PRAGMA user_version")) {
             if (!rows.next() || (rows.getInt(1) != VERSION && rows.getInt(1) != 5))
                 throw new IOException("Unexpected operational SQLite schema");

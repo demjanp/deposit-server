@@ -14,6 +14,7 @@ $script:Manifest=Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
 . (Join-Path $script:PackageRoot 'helpers\LauncherPathHelpers.ps1')
 . (Join-Path $script:PackageRoot 'helpers\LauncherState.ps1')
 . (Join-Path $script:PackageRoot 'helpers\LauncherSetup.ps1')
+. (Join-Path $script:PackageRoot 'helpers\LauncherManaged.ps1')
 . (Join-Path $script:PackageRoot 'helpers\LauncherService.ps1')
 . (Join-Path $script:PackageRoot 'helpers\LauncherLocal.ps1')
 
@@ -44,9 +45,10 @@ function Show-Help { @'
 Deposit Windows launcher
   deposit.bat init-password <neo4j-home> <java-home>
   deposit.bat setup <neo4j-home> <java-home> <data-root> <export-root> [bolt-port]
+  deposit.bat setup-managed <neo4j-home> <java-home> <persistent-root> [bolt-port]
   deposit.bat shell [address] [username] [database]
   deposit.bat operation-id
-  deposit.bat start | status | stop | diagnose
+  deposit.bat start [managed-local-bolt-port] | status | stop | diagnose
   deposit.bat install-service [dedicated-account]
   deposit.bat remove-service
 
@@ -71,6 +73,7 @@ try {
             } finally { $password.Dispose() }
             exit 0
         }
+        'setup-managed' {Setup $Arguments $script:PackageRoot $script:StatePath $script:Manifest -Managed;exit 0}
         'setup' {Setup $Arguments $script:PackageRoot $script:StatePath $script:Manifest;exit 0}
         'shell' {
             if ($Arguments.Count -gt 3) { throw 'Usage: deposit.bat shell [address] [username] [database]' }
@@ -78,7 +81,7 @@ try {
             Invoke-DepositShell $state @Arguments
             exit $LASTEXITCODE
         }
-        'start' {$state=Read-State $script:StatePath;if($state.mode -eq 'service'){Service 'start' $state $script:StatePath $script:PackageRoot $Arguments}else{Start-Local $state $script:PackageRoot};exit 0}
+        'start' {$state=Read-State $script:StatePath;if($state.mode -eq 'service'){Service 'start' $state $script:StatePath $script:PackageRoot $Arguments}else{Start-Local $state $script:PackageRoot $Arguments};exit 0}
         'stop' {$state=Read-State $script:StatePath;if($state.mode -eq 'service'){Service 'stop' $state $script:StatePath $script:PackageRoot $Arguments}else{Stop-Local $state $script:PackageRoot};exit 0}
         'status' {$state=Read-State $script:StatePath;Status $state $script:StatePath $script:PackageRoot;exit 0}
         'diagnose' {$state=Read-State $script:StatePath;Diagnose $state $script:PackageRoot;exit 0}

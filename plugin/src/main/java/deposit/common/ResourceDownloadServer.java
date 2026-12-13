@@ -32,7 +32,7 @@ public final class ResourceDownloadServer implements AutoCloseable {
     public ResourceDownloadServer(ServerContext server, GraphDatabaseAPI database) throws Exception {
         service = new BrowserDownloadService(server, database);
         Properties config = new Properties();
-        try (InputStream in = Files.newInputStream(Path.of(System.getProperty("deposit.config")))) { config.load(in); }
+        try (var in = Files.newBufferedReader(Path.of(System.getProperty("deposit.config")))) { config.load(in); }
         InetAddress address = InetAddress.getByName(config.getProperty("download.listenAddress"));
         int port = Integer.parseInt(config.getProperty("download.port"));
         InetSocketAddress bindAddress = new InetSocketAddress(address, port);

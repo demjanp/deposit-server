@@ -14,7 +14,7 @@ public final class ResourceFiles {
     public final Path root,exports;
     public ResourceFiles() {
         try {
-            var config=new Properties();try(var in=Files.newInputStream(Path.of(System.getProperty("deposit.config")))){config.load(in);}
+            var config=new Properties();try(var in=Files.newBufferedReader(Path.of(System.getProperty("deposit.config")))){config.load(in);}
             root=checkedRoot(config.getProperty("resourceRoot"));exports=checkedRoot(config.getProperty("exportRoot"));
             if(root.startsWith(exports)||exports.startsWith(root))throw new IOException("Overlapping storage roots");
             for(String name:List.of("staging","ocfl","ocfl-work")){

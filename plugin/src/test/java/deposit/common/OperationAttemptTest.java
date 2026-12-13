@@ -445,13 +445,26 @@ class OperationAttemptTest {
         String page="CYPHER 25 CALL deposit.get.queryPage($query, {}, $options, $token) YIELD data RETURN data";
         var params=Json.map("query",query,"options",Map.of("pageSize",2L),"token",actor.token);
         var first=ValueCodec.map(cypher(actor.control,page,params).get("data"));
+        assertCypherError("AUTH_FAILED",()->cypher(actor.control,page,
+            Json.map("query",query,"options",Map.of(),"token","invalid")));
+        var empty=ValueCodec.map(cypher(actor.control,page,Json.map("query","SELECT QueryFixture.Score WHERE QueryFixture.Score = 100",
+            "options",Map.of(),"token",actor.token)).get("data"));
+        assertEquals(first.get("revision"),empty.get("revision"));
+        assertEquals(List.of(),empty.get("rows"));
+        assertNull(empty.get("nextCursor"));
         var scores=new ArrayList<Long>();
         for(Object row:(List<?>)first.get("rows"))scores.add((Long)ValueCodec.map(ValueCodec.map(row).get("values")).get("score"));
         assertEquals(List.of(9L,7L),scores);
+        assertEquals(Set.of("columns","rows","nextCursor","revision"),first.keySet());
+        assertInstanceOf(Long.class,first.get("revision"));
+        var seven=ValueCodec.map(((List<?>)first.get("rows")).get(1));
+        assertEquals(Set.of("values","presence","targets"),seven.keySet());
+        assertEquals(Map.of("score",Map.of("objectId",root.get("id"),"descriptor","Score")),seven.get("targets"));
         params.put("options",Map.of("pageSize",2L,"cursor",first.get("nextCursor"),"maxHops",16L));
         var second=ValueCodec.map(cypher(actor.control,page,params).get("data"));
         assertEquals(2L,ValueCodec.map(ValueCodec.map(((List<?>)second.get("rows")).getFirst()).get("values")).get("score"));
         assertNull(second.get("nextCursor"));
+        assertEquals(first.get("revision"),second.get("revision"));
         for(long previousTimeout:List.of(0L,30_000L)) {
             try(var tx=database.beginTransaction(KernelTransaction.Type.EXPLICIT,LoginContext.AUTH_DISABLED,actor.control.info())) {
                 var context=new RequestContext(tx,Map.of("token",actor.token));
@@ -485,6 +498,42 @@ class OperationAttemptTest {
             });
             assertTrue(timeout.getMessage().contains("LIMIT_EXCEEDED"),timeout.toString());
         }
+        tracked(actor,actor.namespace,"deposit.set.descriptor",List.of(root.get("id"),"Score",8L));
+        params.put("query",query);
+        assertCypherError("REVISION_CONFLICT",()->cypher(actor.control,page,params));
+    }
+
+    @Test void pageTargetsPreserveBindingsWithoutChangingGroups() {
+        Actor actor=actor();
+        tracked(actor,actor.namespace,"deposit.create.class",
+            List.of("Sample",Map.of("descriptors",List.of(Map.of("name","Name","type","String")))));
+        var ids=new HashSet<>();
+        for(int i=0;i<2;i++)ids.add(tracked(actor,actor.namespace,"deposit.create.object",
+            List.of("Sample",Map.of("descriptors",Map.of("Name","same")))).get("id"));
+        var missing=tracked(actor,actor.namespace,"deposit.create.object",List.of("Sample",Map.of())).get("id");
+        var explicit=tracked(actor,actor.namespace,"deposit.create.object",
+            List.of("Sample",Map.of("descriptors",Json.map("Name",null)))).get("id");
+        String page="CYPHER 25 CALL deposit.get.queryPage($query, {}, $options, $token) YIELD data RETURN data";
+        java.util.function.Function<String,List<?>> rows=query->(List<?>)ValueCodec.map(cypher(actor.control,page,
+            Json.map("query",query,"options",Map.of(),"token",actor.token)).get("data")).get("rows");
+        for(String prefix:List.of("SELECT ","SELECT DISTINCT Sample, ")) {
+            var actual=new HashSet<>();
+            for(Object result:rows.apply(prefix+"Sample.Name AS label")) {
+                var row=ValueCodec.map(result);
+                var targets=ValueCodec.map(row.get("targets"));
+                Object id=ValueCodec.map(targets.get("label")).get("objectId");
+                if(prefix.contains("DISTINCT"))assertEquals(Json.map("objectId",id,"descriptor",null),targets.get("Sample"));
+                if(ValueCodec.map(row.get("values")).get("label")!=null)actual.add(id);
+                else assertEquals(Boolean.TRUE.equals(ValueCodec.map(row.get("presence")).get("label"))?explicit:missing,id);
+            }
+            assertEquals(ids,actual);
+        }
+        for(String query:List.of("SELECT DISTINCT Sample.Name WHERE Sample.Name = 'same'",
+                "SELECT Sample.Name, COUNT(Sample) AS total WHERE Sample.Name = 'same'")) {
+            var grouped=rows.apply(query);
+            assertEquals(1,grouped.size());
+            assertTrue(ValueCodec.map(ValueCodec.map(grouped.getFirst()).get("targets")).values().stream().allMatch(Objects::isNull));
+        }
     }
 
     @Test void implicitQueryPagesResumeInsideAnObjectsBindings() {
@@ -508,6 +557,14 @@ class OperationAttemptTest {
             var expected=(List<?>)complete.get("rows");
             assertEquals(query.contains("WHERE")?3:4,expected.size());
             assertNull(complete.get("nextCursor"));
+            for(Object result:expected) {
+                var row=ValueCodec.map(result);
+                var targets=ValueCodec.map(row.get("targets"));
+                if("linked".equals(ValueCodec.map(row.get("values")).get("Entry.Name"))) {
+                    assertEquals(linked,ValueCodec.map(targets.get("Entry.Name")).get("objectId"));
+                    assertNotEquals(linked,ValueCodec.map(targets.get("Tag.Name")).get("objectId"));
+                } else assertNull(targets.get("Tag.Name"));
+            }
             var actual=new ArrayList<>();
             var options=Json.map("pageSize",1L);
             for(int i=0;i<expected.size();i++) {

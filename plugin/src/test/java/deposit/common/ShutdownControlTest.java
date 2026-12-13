@@ -23,7 +23,7 @@ class ShutdownControlTest {
     }
     Map<String,Object> identity(Path secrets)throws Exception{
         var value=Json.read(Files.readString(secrets.resolve("deposit-control/run.json")));
-        value.remove("transactions");value.remove("readers");value.remove("handlers");return value;
+        value.remove("startup");value.remove("transactions");value.remove("readers");value.remove("handlers");return value;
     }
     String request(Path secrets,Map<String,Object> identity)throws Exception{
         String id=UUID.randomUUID().toString();var value=new LinkedHashMap<>(identity);value.put("requestId",id);

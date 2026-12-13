@@ -24,15 +24,60 @@ function Invoke-DepositShell($State, [string]$Address = 'bolt://127.0.0.1:7687',
         $env:JAVACMD = $previousJava
     }
 }
-function Start-Local($State,[string]$PackageRoot) {
+function Start-Local($State,[string]$PackageRoot,[string[]]$Arguments=@()) {
     Test-NoConflictingRuntime $State.neo4jHome
     if(Get-Service -Name $State.serviceName -ErrorAction SilentlyContinue){Fail 'This installation has a registered Windows service. Use its service mode or remove the service first.'}
+    Test-ManagedStart $State $PackageRoot
+    if($Arguments.Count){
+        if(!$State.PSObject.Properties['persistentRoot'] -or $Arguments.Count -ne 1 -or $Arguments[0] -notmatch '^\d{1,5}$' -or
+           [int]$Arguments[0] -lt 1 -or [int]$Arguments[0] -gt 65535){Fail 'Expected a managed local Bolt port in 1..65535'}
+        $address='127.0.0.1:'+([int]$Arguments[0])
+        foreach($config in "$($State.persistentRoot)\neo4j.conf","$($State.neo4jHome)\conf\neo4j.conf"){
+            Set-Neo4jSetting $config 'server.bolt.listen_address' $address
+            Set-Neo4jSetting $config 'server.bolt.advertised_address' $address
+        }
+    }
     $worker=Join-Path $PackageRoot 'helpers\deposit-worker.ps1';$logs=Join-Path $State.neo4jHome 'logs';New-Item -ItemType Directory -Path $logs -Force|Out-Null
     $out=Join-Path $logs 'deposit-console.out.log';$err=Join-Path $logs 'deposit-console.err.log'
-    $log=Join-Path $logs 'neo4j.log';$oldLength=if(Test-Path -LiteralPath $log){(Get-Item -LiteralPath $log).Length}else{0}
-    $arguments="-NoLogo -NoProfile -ExecutionPolicy Bypass -File `"$worker`" -Neo4jHome `"$($State.neo4jHome)`" -JavaHome `"$($State.javaHome)`""
-    $proc=Start-Process powershell.exe -ArgumentList $arguments -WindowStyle Hidden -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
-    while($true){$proc.Refresh();if($proc.HasExited){Fail "Neo4j exited during startup. Inspect $err"};if(Test-Path -LiteralPath $log){$stream=[IO.File]::Open($log,'Open','Read','ReadWrite');try{[void]$stream.Seek($oldLength,'Begin');$reader=New-Object IO.StreamReader($stream);$newLog=$reader.ReadToEnd()}finally{$stream.Dispose()};if($newLog -match 'Started\.'){$server=@(Get-CimInstance Win32_Process -Filter "Name='java.exe'"|Where-Object {$_.CommandLine -and $_.CommandLine.Contains([IO.Path]::GetFullPath($State.neo4jHome)) -and $_.CommandLine -match 'org\.neo4j\.server\.(Neo4jCommunity|CommunityEntryPoint)|Neo4jBoot'}|Select-Object -First 1);if($server.Count){@{pid=[int]$server[0].ProcessId;created=$server[0].CreationDate.ToUniversalTime().ToString('o');workerPid=$proc.Id;mode='local'}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $State.neo4jHome 'deposit-process.json') -Encoding UTF8;Write-Output 'Neo4j started.';return}}};Start-Sleep -Milliseconds 500}
+    $workerArguments="-NoLogo -NoProfile -ExecutionPolicy Bypass -File `"$worker`" -Neo4jHome `"$($State.neo4jHome)`" -JavaHome `"$($State.javaHome)`""
+    $proc=Start-Process powershell.exe -ArgumentList $workerArguments -WindowStyle Hidden -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+    while($true){
+        $proc.Refresh()
+        if($proc.HasExited){Fail "Neo4j exited during startup. Inspect $err and $logs\neo4j.log"}
+        $server=Get-LocalNeo4jRuntime $State.neo4jHome | Select-Object -First 1
+        if($server){
+            $identity=@{pid=[int]$server.ProcessId;created=$server.CreationDate.ToUniversalTime().ToString('o');workerPid=$proc.Id;mode='local'}
+            $identity|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $State.neo4jHome 'deposit-process.json') -Encoding UTF8
+            Wait-DepositStartup $State $server
+            Write-Output 'Deposit started.'
+            return
+        }
+        Start-Sleep -Milliseconds 500
+    }
+}
+function Wait-DepositStartup($State,$Server) {
+    $descriptor=Join-Path $State.secretRoot 'deposit-control\run.json'
+    $start=([DateTimeOffset]$Server.CreationDate.ToUniversalTime()).ToUnixTimeMilliseconds()
+    $process=Get-Process -Id $Server.ProcessId -ErrorAction Stop
+    $port=$null
+    if($State.PSObject.Properties['persistentRoot']){
+        $address=Read-SetupSetting "$($State.neo4jHome)\conf\neo4j.conf" 'server.bolt.listen_address'
+        $port=[int]($address.Split(':')[-1])
+    }
+    $deadline=[DateTime]::UtcNow.AddMinutes(5)
+    while(!$process.HasExited){
+        if([DateTime]::UtcNow -gt $deadline){Fail 'Deposit startup is unconfirmed. Inspect the installation logs before retrying.'}
+        if(Test-Path -LiteralPath $descriptor){
+            try{$run=Get-Content -LiteralPath $descriptor -Encoding UTF8 -Raw|ConvertFrom-Json}
+            catch [IO.IOException]{continue}
+            if($run.pid -eq $Server.ProcessId -and $run.startMillis -eq $start -and $run.installation -ieq $State.neo4jHome){
+                if($run.startup -eq 'failed'){Fail 'Deposit initialization failed. Stop this installation and inspect its logs.'}
+                if($run.startup -eq 'ready' -and (!$port -or (Get-NetTCPConnection -State Listen -LocalPort $port -OwningProcess $Server.ProcessId -ErrorAction SilentlyContinue))){return}
+            }
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    Fail "Deposit exited during startup. Check for another running server and inspect $($State.neo4jHome)\logs"
 }
 function Stop-Local($State,[string]$PackageRoot,[switch]$Force) {
     $file=Join-Path $State.neo4jHome 'deposit-process.json';if(!(Test-Path -LiteralPath $file)){Write-Output 'Deposit local process is not running.';return}

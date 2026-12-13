@@ -15,7 +15,7 @@ public final class RuntimeReadiness {
         String file = System.getProperty("deposit.config");
         if (file == null) throw new IllegalStateException("Deposit configuration is required");
         Properties config = new Properties();
-        try (var input = Files.newInputStream(Path.of(file))) {
+        try (var input = Files.newBufferedReader(Path.of(file))) {
             config.load(input);
             Set<String> required=Set.of("resourceRoot","exportRoot","download.listenAddress","download.port","download.publicBaseUrl","secretRoot");
             if (!config.stringPropertyNames().containsAll(required)

@@ -90,4 +90,10 @@ For implicit queries whose selected Classes are connected by declared Class rela
 
 `deposit.get.query` streams results. Set `timeoutMs` to a positive number of milliseconds for a request deadline. The default `0` leaves the deadline unset. Use `deposit.get.queryPage` for cursor paging. Pass the same query, parameters, and options when requesting the next page and supply the cursor from the previous response. The default page size is 200 and the maximum is 1,000. Cursors bind to the actor, Namespace, query, and revision. After a revision conflict, refresh and start a new page request.
 
+## Query page identities
+
+Every page includes the Namespace revision checked during that read, including empty and last pages. Each row has a `targets` map keyed by the same output names as `values` and `presence`. For example, `SELECT Specimen.Code AS code` returns the bound Object UUID in `targets.code.objectId` and `Code` in `targets.code.descriptor`. A projected Object has a null descriptor. Missing and explicitly null values on a bound Object retain their targets. An unmatched Object has a null target.
+
+Aggregates, groups and COLLECT return null targets. DISTINCT retains a target only if that binding's Object is explicitly projected. Identity never changes which rows are returned. Use the page revision to detect stale edits and respect normal write permissions. A target conveys no write authority. The native streaming procedure keeps its existing columns.
+
 See the [procedure reference](procedures.md) for exact procedure signatures and call templates.

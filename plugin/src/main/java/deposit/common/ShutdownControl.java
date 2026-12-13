@@ -25,7 +25,7 @@ final class ShutdownControl implements AutoCloseable {
 
     static ShutdownControl start(ServerContext server,UUID database,Runnable awaitInitialization)throws IOException {
         Path config=Path.of(System.getProperty("deposit.config")).toAbsolutePath().normalize();
-        Properties values=new Properties();try(var input=Files.newInputStream(config)){values.load(input);}
+        Properties values=new Properties();try(var input=Files.newBufferedReader(config)){values.load(input);}
         String configuredSecretRoot=values.getProperty("secretRoot");
         if(configuredSecretRoot==null||configuredSecretRoot.isBlank())throw new IOException("Deposit secretRoot is required");
         Path secrets=Path.of(configuredSecretRoot).toAbsolutePath().normalize();
@@ -158,7 +158,7 @@ final class ShutdownControl implements AutoCloseable {
             throw new CompletionException(failure);
         }
     }
-    private void publishDescriptor()throws IOException{var descriptor=new LinkedHashMap<>(identity);descriptor.putAll(server.shutdownCounts());if(!descriptor.equals(publishedDescriptor)){writeAtomic(directory.resolve("run.json"),descriptor);publishedDescriptor=descriptor;}}
+    private void publishDescriptor()throws IOException{var descriptor=new LinkedHashMap<>(identity);descriptor.putAll(server.shutdownCounts());descriptor.put("startup",server.startupState());if(!descriptor.equals(publishedDescriptor)){writeAtomic(directory.resolve("run.json"),descriptor);publishedDescriptor=descriptor;}}
     private void writeAtomic(Path target,Map<String,Object> value)throws IOException {
         Path temporary=target.resolveSibling(target.getFileName()+"."+UUID.randomUUID()+".partial");
         try{Files.writeString(temporary,Json.write(value),StandardOpenOption.CREATE_NEW);ensureOwner(temporary,runtimeIdentity);validateAcl(temporary,allowedIdentities);Files.move(temporary,target,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);}finally{Files.deleteIfExists(temporary);}

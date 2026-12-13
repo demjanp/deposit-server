@@ -278,7 +278,7 @@ public final class ServerContext implements TransactionExecutionMonitor, org.neo
         synchronized(lifecycleLock){if(initialized)return;if(stopping)throw new IllegalStateException("Deposit is shutting down");database=db;}
         try {
             Path configPath=Path.of(System.getProperty("deposit.config")).toAbsolutePath();
-            Properties configuration=new Properties();try(var input=Files.newInputStream(configPath)){configuration.load(input);}
+            Properties configuration=new Properties();try(var input=Files.newBufferedReader(configPath)){configuration.load(input);}
             String restoreTime=configuration.getProperty("operationRestoreTime");
             Long restoredAt=restoreTime==null?null:java.time.Instant.parse(restoreTime).toEpochMilli();
             if(restoredAt!=null && restoredAt>sessionTime())throw new IllegalStateException("Operation restore time is ahead of the server clock");
@@ -324,6 +324,10 @@ public final class ServerContext implements TransactionExecutionMonitor, org.neo
         beginStop();
         ResourceDownloadServer currentDownloads=downloads;
         if(currentDownloads!=null)currentDownloads.stopAccepting();
+    }
+    String startupState(){
+        if(readiness.isCompletedExceptionally())return "failed";
+        return initialized?"ready":"starting";
     }
     Map<String,Object> shutdownCounts(){
         ResourceDownloadServer currentDownloads=downloads;

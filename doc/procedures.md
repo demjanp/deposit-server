@@ -734,6 +734,7 @@ CALL deposit.get.query('SELECT Specimen.Code AS code ORDER BY code', {}, {}, $to
 
 ### deposit.get.queryPage
 Purpose: Run a Deposit Query Language query and return one page.
+The returned map always contains `columns`, `rows`, `nextCursor` and the integer Namespace `revision`. Each row includes `values`, `presence` and `targets`. See [query page identities](query-language.md#query-page-identities). This changes the response for strict clients without changing any input or YIELD field.
 Inputs: query (String), parameters (Map<String,Object>), options (Map<String,Object>), token (String).
 Access: Namespace viewer.
 Example:

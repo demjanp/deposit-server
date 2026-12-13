@@ -139,6 +139,33 @@ function Set-DepositSecretIdentity($State,[string]$Identity) {
     Set-SecretDirectoryAccess $target $Identity
     return $target
 }
+# OperationalStore requires a single owner, even when changing execution mode.
+# Only change the private SQLite directory and its files while the server is offline.
+function Set-OperationalOwner($State,[string]$Identity) {
+    $directory=Join-Path $State.dataRoot 'operational'
+    if(!(Test-Path -LiteralPath $directory)){return}
+    $item=Get-Item -LiteralPath $directory -Force
+    if(!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){Fail 'Unsafe operational directory'}
+    $sid=([Security.Principal.NTAccount]$Identity).Translate([Security.Principal.SecurityIdentifier])
+    $acl=New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true,$false)
+    $acl.SetOwner($sid)
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+    $returning=$sid.Equals([Security.Principal.WindowsIdentity]::GetCurrent().User)
+    if($returning){Set-Acl -LiteralPath $directory -AclObject $acl}
+    foreach($name in 'operational.sqlite','operational.sqlite-wal','operational.sqlite-shm','operational.sqlite-journal'){
+        $path=Join-Path $directory $name
+        if(!(Test-Path -LiteralPath $path)){continue}
+        $file=Get-Item -LiteralPath $path -Force
+        if($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)){Fail 'Unsafe operational file'}
+        $private=New-Object Security.AccessControl.FileSecurity
+        $private.SetAccessRuleProtection($true,$false)
+        $private.SetOwner($sid)
+        $private.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','Allow'))
+        Set-Acl -LiteralPath $path -AclObject $private
+    }
+    if(!$returning){Set-Acl -LiteralPath $directory -AclObject $acl}
+}
 function Service([string]$Operation,$State,[string]$StatePath,[string]$PackageRoot,[string[]]$Arguments) {
     Set-RuntimeEnvironment $State
     $neo4j=Join-Path $State.neo4jHome 'bin\neo4j.bat'
@@ -146,6 +173,7 @@ function Service([string]$Operation,$State,[string]$StatePath,[string]$PackageRo
         . (Join-Path $PackageRoot 'helpers\Credentials.ps1')
         Test-NoConflictingRuntime $State.neo4jHome
         Assert-NoInstalledDepositService $State
+        Test-ManagedStart $State $PackageRoot
         $suiteJournal=Assert-ActiveSuiteInstallation $State $PackageRoot
         if($Arguments.Count -gt 1){Fail 'Usage: deposit.bat install-service [dedicated-account]'}
         $account=if($Arguments.Count -eq 1){$Arguments[0]}else{"NT SERVICE\$($State.serviceName)"}
@@ -173,7 +201,15 @@ function Service([string]$Operation,$State,[string]$StatePath,[string]$PackageRo
             Register-ActiveSuiteServiceIntent $suiteJournal $PackageRoot $State 'configured'
             $null=Set-DepositSecretIdentity $State $account
             foreach($path in @($State.neo4jHome,$State.javaHome)) {& icacls.exe (Get-IcaclsPath $path) '/grant' "$account`:(OI)(CI)RX" '/Q' | Out-Null;if($LASTEXITCODE -ne 0){Fail "Could not grant service read access to $path"}}
-            foreach($path in @((Join-Path $State.neo4jHome 'data'),(Join-Path $State.neo4jHome 'logs'),$State.dataRoot,$State.exportRoot)) {New-Item -ItemType Directory -Path $path -Force|Out-Null;& icacls.exe (Get-IcaclsPath $path) '/grant' "$account`:(OI)(CI)M" '/T' '/Q' | Out-Null;if($LASTEXITCODE -ne 0){Fail "Could not grant service access to $path"}}
+            $database=Join-Path $State.neo4jHome 'data'
+            if($State.PSObject.Properties['persistentRoot']){
+                # Java resolves the children by name. Don't inherit this grant into the DPAPI file.
+                & icacls.exe (Get-IcaclsPath $State.persistentRoot) '/grant' "$($account):RX" '/Q' | Out-Null
+                if($LASTEXITCODE){Fail 'Cannot grant service traversal of the persistent root'}
+                $database=Join-Path $State.persistentRoot 'data'
+            }
+            foreach($path in @($database,(Join-Path $State.neo4jHome 'logs'),$State.dataRoot,$State.exportRoot)) {New-Item -ItemType Directory -Path $path -Force|Out-Null;& icacls.exe (Get-IcaclsPath $path) '/grant' "$account`:(OI)(CI)M" '/T' '/Q' | Out-Null;if($LASTEXITCODE -ne 0){Fail "Could not grant service access to $path"}}
+            if($State.PSObject.Properties['persistentRoot']){Set-OperationalOwner $State $account}
             Set-DepositServiceState $State $account;Save-State $StatePath $State
         } finally {if($ptr -ne [IntPtr]::Zero){[Runtime.InteropServices.Marshal]::ZeroFreeGlobalAllocUnicode($ptr)};if($credential){$credential.Dispose()};$password=$null;if($lifecycleLock){$lifecycleLock.Dispose()}}
         Write-Output "Service $($State.serviceName) installed for $account. Start with: deposit.bat start"
@@ -186,6 +222,15 @@ function Service([string]$Operation,$State,[string]$StatePath,[string]$PackageRo
         try {
             $service=Get-Service -Name $State.serviceName -ErrorAction SilentlyContinue
             if($service -and $service.Status -ne 'Stopped'){$serviceIdentity=Get-DepositServiceIncarnation $State;$drain=Drain-ServiceInstallation $State $serviceIdentity;Assert-DepositServiceIncarnation $State $serviceIdentity $drain;Stop-Service -Name $State.serviceName -ErrorAction Stop; $service.WaitForStatus('Stopped')}
+            if($State.PSObject.Properties['persistentRoot'] -and $State.mode -eq 'service'){
+                Set-OperationalOwner $State ([Security.Principal.WindowsIdentity]::GetCurrent().Name)
+                foreach($path in (Join-Path $State.persistentRoot 'data'),$State.dataRoot,$State.exportRoot){
+                    & icacls.exe (Get-IcaclsPath $path) '/remove:g' $State.serviceAccount '/T' '/L' '/Q' | Out-Null
+                    if($LASTEXITCODE){Fail "Cannot remove managed service access to $path"}
+                }
+                & icacls.exe (Get-IcaclsPath $State.persistentRoot) '/remove:g' $State.serviceAccount '/Q' | Out-Null
+                if($LASTEXITCODE){Fail 'Cannot restore private access to the persistent root'}
+            }
             & $neo4j windows-service uninstall
             if($LASTEXITCODE -ne 0){Fail 'Neo4j Windows service removal failed'}
             $null=Set-DepositSecretIdentity $State ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
@@ -195,12 +240,15 @@ function Service([string]$Operation,$State,[string]$StatePath,[string]$PackageRo
     }
     if($Operation -eq 'start'){
         Test-NoConflictingRuntime $State.neo4jHome
+        Test-ManagedStart $State $PackageRoot
         if(!$service){Fail 'Service is not installed. Run deposit.bat install-service <dedicated-account> from an elevated shell.'}
         $suiteJournal=Assert-ActiveSuiteInstallation $State $PackageRoot
         $lifecycleLock=Enter-ActiveSuiteLifecycle $suiteJournal $PackageRoot $State
         try {
             Register-ActiveSuiteServiceIntent $suiteJournal $PackageRoot $State 'running'
             Start-Service -Name $State.serviceName -ErrorAction Stop
+            $identity=Get-DepositServiceIncarnation $State
+            Wait-DepositStartup $State (Get-CimInstance Win32_Process -Filter "ProcessId=$($identity.pid)")
         } finally {if($lifecycleLock){$lifecycleLock.Dispose()}}
         return
     }

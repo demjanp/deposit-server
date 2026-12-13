@@ -90,6 +90,30 @@ public final class GetQueryService extends BaseService {
         return presence;
     }
 
+    // Row IDs follow the same binding order as the repository execution plan.
+    // DISTINCT can retain an arbitrary representative unless the Object itself is a key.
+    private Map<String,Integer> targetBindings() {
+        var indices=new HashMap<String,Integer>();
+        for(String binding:plan.bindings.keySet())indices.put(binding,indices.size());
+        if(plan.aggregate||plan.collect)indices.clear();
+        else if(plan.parsed.distinct()) {
+            var objects=new HashSet<String>();
+            for(var p:plan.projections)if(p.field()==null)objects.add(p.binding());
+            indices.keySet().retainAll(objects);
+        }
+        return indices;
+    }
+    private Map<String,Object> targets(Row row,Map<String,Integer> bindings) {
+        var targets=new LinkedHashMap<String,Object>();
+        for(var p:plan.projections) {
+            checkLive();
+            Integer index=bindings.get(p.binding());
+            String id=index==null?null:row.ids().get(index);
+            targets.put(p.name(),id==null?null:Json.map("objectId",id,"descriptor",p.field()==null?null:p.field().name()));
+        }
+        return targets;
+    }
+
     private void normalizeGeometries(List<Map<String,Object>> values,List<String> columns) {
         if(values.isEmpty())return;
         if(values.size()<16||GEOMETRY_WORKERS.getParallelism()==1) {
@@ -197,6 +221,7 @@ public final class GetQueryService extends BaseService {
         prepare(logical);
         try {
             if(!plan.canResumeByBinding())after=null;
+            var bindings=targetBindings();
             var geometryColumns=plan.deferredGeometryColumns();
             var rows=new ArrayList<Map<String,Object>>();
             var geometryRows=new ArrayList<Map<String,Object>>();
@@ -207,7 +232,7 @@ public final class GetQueryService extends BaseService {
                 while(rows.size()<size&&iterator.hasNext()) {
                     var row=iterator.next();
                     var values=values(row,true);
-                    rows.add(Json.map("values",values,"presence",presence(row)));
+                    rows.add(Json.map("values",values,"presence",presence(row),"targets",targets(row,bindings)));
                     if(!geometryColumns.isEmpty())geometryRows.add(values);
                     lastBinding=row.ids();
                 }
@@ -221,7 +246,7 @@ public final class GetQueryService extends BaseService {
                 if(plan.canResumeByBinding())cursor.put("after",lastBinding);
                 meta.put("nextCursor",CursorCodec.encode(c,cursor));
             }
-            var data=Json.map("columns",plan.columns(),"rows",rows);
+            var data=Json.map("columns",plan.columns(),"rows",rows,"revision",c.revision);
             checkQueryRevision();
             return new DataRow(data,meta);
         } catch(RuntimeException failure) {
