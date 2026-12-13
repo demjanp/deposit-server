@@ -9,28 +9,33 @@ public final class QueryContracts {
 
     public record ClassInfo(String id, Map<String,String> types) {}
     public record Field(String binding, String name, String type, String variable) {}
-    public record Cell(String type, Object value, boolean present) {}
-    public record ImplicitRoute(String binding, List<List<String>> layers) {}
-    public record RootScan(String classId, String firstId) {}
+    public record Cell(String type, Object value, boolean present, boolean applicable) {
+        public Cell(String type,Object value,boolean present){this(type,value,present,true);}
+    }
+    public record Selection(List<String> classIds, Set<String> objectIds) {}
+    public record Step(String classId,Set<String> parents) {}
+    /** Per root Class, ordered shortest-path steps for each declared destination. */
+    public record Routes(Map<String,Map<String,List<Step>>> byRoot,Integer maxHops) {}
 
     /** Immutable repository input. Binding iteration order determines returned Object columns. */
     public record ExecutionPlan(String cypher, Map<String,Object> parameters,
-                                Map<String,String> bindings, List<Field> fields, List<ImplicitRoute> implicitRoutes,
-                                RootScan rootScan) {
-        public ExecutionPlan(String cypher,Map<String,Object> parameters,Map<String,String> bindings,List<Field> fields) {
-            this(cypher,parameters,bindings,fields,List.of(),null);
+                                Map<String,Selection> bindings, List<Field> fields, Routes routes) {
+        public ExecutionPlan(String cypher,Map<String,Object> parameters,Map<String,Selection> bindings,List<Field> fields) {
+            this(cypher,parameters,bindings,fields,null);
         }
         public ExecutionPlan {
             parameters = Collections.unmodifiableMap(new LinkedHashMap<>(parameters));
             bindings = Collections.unmodifiableMap(new LinkedHashMap<>(bindings));
             fields = List.copyOf(fields);
-            implicitRoutes = List.copyOf(implicitRoutes);
         }
     }
 
     /** One graph row whose fields are decoded on demand by query execution. */
-    public record Binding(Map<String,Node> objects, java.util.function.Function<Field,Cell> field,
+    public record Binding(Map<String,Node> objects, Map<String,String> classes, java.util.function.Function<Field,Cell> field,
                           Map<String,Object> raw, List<String> ids) {
+        public Binding(Map<String,Node> objects,java.util.function.Function<Field,Cell> field,Map<String,Object> raw,List<String> ids) {
+            this(objects,Map.of(),field,raw,ids);
+        }
         public Binding(Map<String,Node> objects,Map<Field,Cell> fields,Map<String,Object> raw,List<String> ids) {
             this(objects,fields::get,raw,ids);
         }

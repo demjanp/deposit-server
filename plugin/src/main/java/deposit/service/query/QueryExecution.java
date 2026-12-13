@@ -48,6 +48,8 @@ public final class QueryExecution {
     private int compareRows(Row a,Row b){check.run();for(int i=0;i<plan.order.size();i++){int index=plan.order.get(i);Cell x=a.cells.get(index),y=b.cells.get(index);int cmp=compare(x.type(),x.value(),y.value());if(cmp!=0){if(x.value()!=null&&y.value()!=null&&plan.parsed.order().get(i).descending())cmp=-cmp;return cmp;}}
         if(a.groupKey!=null)return a.groupKey.compareTo(b.groupKey);for(int i=0;i<a.ids.size();i++){int c=Comparator.<String>nullsLast(Comparator.naturalOrder()).compare(a.ids.get(i),b.ids.get(i));if(c!=0)return c;}return 0;}
     private Cell cell(Projection p,Binding b){
+        if(p.classId()!=null&&!p.classId().equals(b.classes().get(p.binding())))
+            return new Cell(p.type(),null,false,false);
         if(p.field()!=null)return b.cell(p.field());
         var object=b.objects().get(p.binding());
         return new Cell("Object",object,object!=null);

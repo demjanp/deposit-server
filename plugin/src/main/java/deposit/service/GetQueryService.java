@@ -44,15 +44,17 @@ public final class GetQueryService extends BaseService {
             c.fail("REVISION_CONFLICT","Revision changed during query export");
     }
     private void prepare(Map<String,Object> request) {
-        long timeout=integer(request.getOrDefault("timeoutMs",0L)),hops=integer(request.getOrDefault("maxHops",DEFAULT_MAX_HOPS));
-        if(timeout<0||hops<1||hops>Integer.MAX_VALUE)c.fail("VALIDATION_FAILED","Invalid timeoutMs or automatic maxHops");
+        long timeout=integer(request.getOrDefault("timeoutMs",0L));
+        Long hops=request.containsKey("maxHops")?integer(request.get("maxHops")):null;
+        if(timeout<0||hops!=null&&(hops<1||hops>Integer.MAX_VALUE))c.fail("VALIDATION_FAILED","Invalid timeoutMs or automatic maxHops");
         started=System.nanoTime();
         timeoutNanos=TimeUnit.MILLISECONDS.toNanos(timeout);
         if(timeout>0)timer=DEADLINES.schedule(()->{expired.set(true);c.tx.terminate();},timeout,TimeUnit.MILLISECONDS);
         try {
             repository=new GetQueryRepository(c);
             var parsed=QueryParser.parse(string(request.get("query")),this::checkLive);
-            plan=QueryTranslator.translateToCypher(parsed,c.namespaceId,(int)hops,repository::schema,()->repository.classGraph(this::checkLive),
+            plan=QueryTranslator.translateToCypher(parsed,c.namespaceId,hops==null?null:hops.intValue(),repository::schema,
+                ids->repository.schemas(ids,this::checkLive),()->repository.classGraph(this::checkLive),
                 request.containsKey("parameters")?ValueCodec.map(request.get("parameters")):Map.of(),this::checkLive);
             checkLive();
         } catch(RuntimeException failure) {
@@ -105,9 +107,10 @@ public final class GetQueryService extends BaseService {
     }
     private Map<String,Object> targets(Row row,Map<String,Integer> bindings) {
         var targets=new LinkedHashMap<String,Object>();
-        for(var p:plan.projections) {
+        for(int i=0;i<plan.projections.size();i++) {
             checkLive();
-            Integer index=bindings.get(p.binding());
+            var p=plan.projections.get(i);
+            Integer index=row.cells().get(i).applicable()?bindings.get(p.binding()):null;
             String id=index==null?null:row.ids().get(index);
             targets.put(p.name(),id==null?null:Json.map("objectId",id,"descriptor",p.field()==null?null:p.field().name()));
         }
@@ -193,7 +196,7 @@ public final class GetQueryService extends BaseService {
         startRead(request,true,pinnedRevision);
         long size=integer(request.getOrDefault("pageSize",200L));
         if(size<1||size>1000)c.fail("LIMIT_EXCEEDED","pageSize must be between 1 and 1000");
-        var logical=Json.map("parameters",Map.of(),"maxHops",DEFAULT_MAX_HOPS,"timeoutMs",0L);
+        var logical=Json.map("parameters",Map.of(),"timeoutMs",0L);
         logical.putAll(request);
         logical.remove("pageSize");
         logical.remove("cursor");
@@ -209,7 +212,8 @@ public final class GetQueryService extends BaseService {
                 if(request.containsKey("maxHops"))
                     c.fail("VALIDATION_FAILED","Cursor does not match query");
                 // Continue older pages with the hop bound used to compute their offset.
-                logical.put("maxHops",PREVIOUS_DEFAULT_MAX_HOPS);
+                logical.put("maxHops",DEFAULT_MAX_HOPS);
+                if(!matchesQueryCursor(logical,cursor,allowPreviousTimeout))logical.put("maxHops",PREVIOUS_DEFAULT_MAX_HOPS);
                 if(!matchesQueryCursor(logical,cursor,allowPreviousTimeout))
                     c.fail("VALIDATION_FAILED","Cursor does not match query");
             }

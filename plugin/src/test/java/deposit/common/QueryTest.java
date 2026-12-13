@@ -8,12 +8,12 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
 class QueryTest {
-    static QueryTranslator.QueryPlan plan(String query,Map<String,Object> parameters){return QueryTranslator.translateToCypher(QueryParser.parse(query),"namespace",3,name->new ClassInfo(name,Map.of("Mass","Float","Code","String","N","Integer","Elapsed","Duration","Bag","DDict")),parameters,()->{});}
+    static QueryTranslator.QueryPlan plan(String query,Map<String,Object> parameters){return QueryTranslator.translateToCypher(QueryParser.parse(query),"namespace",3,name->new ClassInfo(name,Map.of("Mass","Float","Code","String","N","Integer","Elapsed","Duration","Bag","DDict")),ids->Map.of(),Map::of,parameters,()->{});}
     static List<QueryExecution.Row> run(String query,List<Object> values){var p=plan(query,Map.of());var bindings=new ArrayList<Binding>();int i=0;for(Object v:values){var fields=new HashMap<Field,Cell>();for(var f:p.fields)fields.put(f,new Cell(f.type(),v,true));bindings.add(new Binding(Map.of(),fields,Map.of(),List.of("id"+i++)));}try(var rows=new QueryExecution(p,()->{}).execute(bindings.stream())){return rows.toList();}}
-    @Test void precedenceAndEscapedTokens(){var p=QueryParser.parse("SELECT \"A\"\"B\".Code AS code WHERE code = 'it''s' OR code = 'x' AND NOT code IS MISSING");assertEquals("A\"B",p.select().getFirst().ref().object());var root=(QueryParser.Logic)p.where();assertEquals("OR",root.op());assertEquals("AND",((QueryParser.Logic)root.right()).op());}
+    @Test void precedenceAndEscapedTokens(){var p=QueryParser.parse("SELECT \"A\"\"B\".Code AS code WHERE code = 'it''s' OR code = 'x' AND NOT code IS MISSING");assertEquals("A\"B",p.select().getFirst().ref().selector().name());var root=(QueryParser.Logic)p.where();assertEquals("OR",root.op());assertEquals("AND",((QueryParser.Logic)root.right()).op());}
     @Test void rejectsIncompleteOrUnsupportedGrammar(){assertThrows(ExceptionHandler.DepositException.class,()->QueryParser.parse("SELECT A WHERE "+"NOT ".repeat(200)+"A.N=1"));for(String q:List.of("SELECT A trailing","SELECT A WHERE A-*->B","SELECT A WHERE A-*0..2->B","SELECT A WHERE A-*11..1->B","SELECT SUM(A.N)","SELECT A WHERE A.N IN (1,2)","SELECT A WHERE A.N = 1e999","SELECT A WHERE A.N = 'unterminated"))assertThrows(ExceptionHandler.DepositException.class,()->QueryParser.parse(q),q);}
     @Test void typedParametersAndInjectionAreBound(){String dangerous="x') MATCH (n) DETACH DELETE n //";var p=plan("SELECT A.Code WHERE A.Code = $value",Map.of("value",dangerous));assertFalse(p.cypher.contains(dangerous));assertTrue(p.cypher.startsWith("CYPHER 25"));assertThrows(ExceptionHandler.DepositException.class,()->plan("SELECT A.Code WHERE A.Code=$v AND A.N=$v",Map.of("v","x")));assertThrows(ExceptionHandler.DepositException.class,()->plan("SELECT A.Code",Map.of("unused",1L)));}
-    @Test void repositoryProjectionCopiesNullableParametersAndPreservesBindingOrder(){var p=plan("SELECT A,B WHERE A.Code = $value",Map.of("value","bound"));var execution=p.executionPlan();assertEquals(List.of("A","B"),new ArrayList<>(execution.bindings().keySet()));assertEquals(p.fields,execution.fields());assertEquals(p.cypher,execution.cypher());assertThrows(UnsupportedOperationException.class,()->execution.bindings().put("C","C"));var nullable=new LinkedHashMap<String,Object>();nullable.put("optional",null);var nullablePlan=new QueryContracts.ExecutionPlan("RETURN $optional",nullable,new LinkedHashMap<>(),List.of());assertTrue(nullablePlan.parameters().containsKey("optional"));assertNull(nullablePlan.parameters().get("optional"));assertThrows(UnsupportedOperationException.class,()->execution.parameters().put("other",null));}
+    @Test void repositoryProjectionCopiesNullableParametersAndPreservesBindingOrder(){var p=plan("SELECT A,B WHERE A.Code = $value",Map.of("value","bound"));var execution=p.executionPlan();assertEquals(List.of("A","B"),execution.bindings().values().stream().map(s->s.classIds().getFirst()).toList());assertEquals(p.fields,execution.fields());assertEquals(p.cypher,execution.cypher());assertThrows(UnsupportedOperationException.class,()->execution.bindings().clear());var nullable=new LinkedHashMap<String,Object>();nullable.put("optional",null);var nullablePlan=new QueryContracts.ExecutionPlan("RETURN $optional",nullable,new LinkedHashMap<>(),List.of());assertTrue(nullablePlan.parameters().containsKey("optional"));assertNull(nullablePlan.parameters().get("optional"));assertThrows(UnsupportedOperationException.class,()->execution.parameters().put("other",null));}
     @Test void explicitPathsAcceptDepthAbovePreviousCap(){
         var relation=(QueryParser.Relation)QueryParser.parse("SELECT A WHERE A-*1..25->B").where();
         assertEquals(25,relation.max());
@@ -23,16 +23,16 @@ class QueryTest {
         var parsed=QueryParser.parse("SELECT Inventory.Code, Shelf.Code WHERE Inventory.Code=$key");
         var graph=Map.of("Inventory",Set.of("Location"),"Location",Set.of("Inventory","Shelf"),"Shelf",Set.of("Location"));
         var schema=(java.util.function.Function<String,ClassInfo>) name->new ClassInfo(name,Map.of("Code","String"));
-        var plan=QueryTranslator.translateToCypher(parsed,"ns",2,schema,()->graph,Map.of("key","target"),()->{});
+        var plan=QueryTranslator.translateToCypher(parsed,"ns",2,schema,ids->Map.of(),()->graph,Map.of("key","target"),()->{});
         assertTrue(plan.cypher.contains(",value:$"));
         assertTrue(plan.cypher.contains("RETURN o0 ORDER BY o0.id"));
-        assertEquals(List.of(new ImplicitRoute("Shelf",List.of(List.of("Location"),List.of("Shelf")))),
-            plan.executionPlan().implicitRoutes());
+        assertEquals(List.of(new Step("Location",Set.of("Inventory")),new Step("Shelf",Set.of("Location"))),
+            plan.executionPlan().routes().byRoot().get("Inventory").get("Shelf"));
         assertTrue(plan.parameters.containsValue("target"));
         assertFalse(plan.cypher.contains("target"));
-        assertEquals(List.of(new ImplicitRoute("Shelf",List.of())),QueryTranslator
-            .translateToCypher(parsed,"ns",1,schema,()->graph,Map.of("key","target"),()->{})
-            .executionPlan().implicitRoutes());
+        assertEquals(List.of(),QueryTranslator
+            .translateToCypher(parsed,"ns",1,schema,ids->Map.of(),()->graph,Map.of("key","target"),()->{})
+            .executionPlan().routes().byRoot().get("Inventory").get("Shelf"));
     }
     @Test void predicatesUnderDisjunctionOrNegationStayInTheTypedFilter() {
         var plan=plan("SELECT A.Code WHERE A.Code='first' AND (A.Code='second' OR NOT A.Code='third')",Map.of());

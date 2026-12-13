@@ -16,14 +16,44 @@ public final class GetQueryRepository {
     private static final int CACHED_NEIGHBORS=32_768;
     private final Transaction tx;private final CoreRepository core;private final String namespace;
     public GetQueryRepository(RequestContext c){tx=c.tx;core=new CoreRepository(tx,c.timestamp);namespace=c.namespaceId;}
-    public ClassInfo schema(String name){Node clazz=core.find("Class",Map.of("namespaceId",namespace,"name",name));if(clazz==null||!clazz.hasLabel(Label.label("DepositLive")))throw ExceptionHandler.fail("NOT_FOUND","Class not found: "+name);
-        var types=new LinkedHashMap<String,String>();for(Node d:core.children(clazz,"ClassDescriptor"))if(d.hasLabel(Label.label("DepositLive"))&&core.owner(d).equals(clazz))types.put((String)d.getProperty("name"),(String)d.getProperty("type"));return new ClassInfo(CoreRepository.id(clazz),types);}
+    public ClassInfo schema(String name) {
+        Node clazz=core.find("Class",Map.of("namespaceId",namespace,"name",name));
+        if(clazz==null||!liveInScope(clazz,CLASS)||!contained(clazz))throw ExceptionHandler.fail("NOT_FOUND","Class not found: "+name);
+        return schema(clazz);
+    }
+    private ClassInfo schema(Node clazz) {
+        var types=new LinkedHashMap<String,String>();
+        for(Node d:core.children(clazz,"ClassDescriptor"))
+            if(d.hasLabel(LIVE)&&core.owner(d).equals(clazz))types.put((String)d.getProperty("name"),(String)d.getProperty("type"));
+        return new ClassInfo(CoreRepository.id(clazz),types);
+    }
+    public Map<String,ClassInfo> schemas(Set<String> ids,Runnable check) {
+        var classes=new TreeMap<String,ClassInfo>();
+        if(ids==null) {
+            for(Node clazz:core.nodes("Class",Map.of("namespaceId",namespace))) {
+                check.run();
+                if(liveInScope(clazz,CLASS)&&contained(clazz))classes.put((String)clazz.getProperty("name"),schema(clazz));
+            }
+        } else for(String id:ids) {
+            check.run();
+            Node object=core.entity("Object",namespace,id);
+            if(object==null||!liveInScope(object,OBJECT)||!contained(object))continue;
+            Node clazz=memberClass(object);
+            if(clazz!=null&&liveInScope(clazz,CLASS)&&contained(clazz))
+                classes.computeIfAbsent((String)clazz.getProperty("name"),k->schema(clazz));
+        }
+        return classes;
+    }
+    private Node memberClass(Node object) {
+        Relationship membership=core.membership(object);
+        return membership!=null&&namespace.equals(membership.getProperty("namespaceId",null))?membership.getEndNode():null;
+    }
     public Map<String,Set<String>> classGraph(Runnable check) {
         var graph=new HashMap<String,Set<String>>();
         for(var edge:core.relationships(namespace,"ClassRelationship",check)) {
             Node start=edge.getStartNode(),end=edge.getEndNode();
             if(!namespace.equals(edge.getProperty("namespaceId",null))
-                    ||!start.hasLabel(LIVE)||!end.hasLabel(LIVE))continue;
+                    ||!liveInScope(start,CLASS)||!liveInScope(end,CLASS)||!contained(start)||!contained(end))continue;
             String source=CoreRepository.id(start),target=CoreRepository.id(end);
             graph.computeIfAbsent(source,key->new HashSet<>()).add(target);
             graph.computeIfAbsent(target,key->new HashSet<>()).add(source);
@@ -33,10 +63,6 @@ public final class GetQueryRepository {
     public Stream<Binding> execute(ExecutionPlan plan,Runnable check,boolean deferGeometry) {
         check.run();
         var traversal=new ImplicitTraversal(check);
-        if(plan.rootScan()!=null) {
-            return scanRoots(plan.rootScan(),check)
-                .flatMap(root->expandImplicit(plan,root,Map.of(),traversal,check,deferGeometry));
-        }
         Result result=tx.execute(plan.cypher(),plan.parameters());
         var iterator=new Spliterators.AbstractSpliterator<Map<String,Object>>(Long.MAX_VALUE,Spliterator.ORDERED) {
             @Override public boolean tryAdvance(java.util.function.Consumer<? super Map<String,Object>> action) {
@@ -47,74 +73,137 @@ public final class GetQueryRepository {
             }
         };
         return StreamSupport.stream(iterator,false).onClose(result::close).flatMap(raw->{
-            if(!plan.implicitRoutes().isEmpty())return expandImplicit(plan,(Node)raw.get("o0"),raw,traversal,check,deferGeometry);
+            if(plan.routes()!=null)return traversal.expand(plan,(Node)raw.get("o0"))
+                .map(objects->binding(objects,raw,check,deferGeometry));
             var objects=new LinkedHashMap<String,Node>();
-            int n=0;
-            for(String name:plan.bindings().keySet())objects.put(name,(Node)raw.get("o"+n++));
+            for(String name:plan.bindings().keySet())objects.put(name,(Node)raw.get(name));
             return Stream.of(binding(objects,raw,check,deferGeometry));
         });
     }
-    private Stream<Node> scanRoots(RootScan scan,Runnable check) {
-        Node clazz=core.entity("Class",namespace,scan.classId());
-        if(clazz==null||!liveInScope(clazz,CLASS)||!contained(clazz))return Stream.empty();
-        var roots=new TreeMap<String,Node>();
-        try(var memberships=clazz.getRelationships(Direction.INCOMING,MEMBER_OF)) {
-            for(Relationship membership:memberships) {
-                check.run();
-                if(!namespace.equals(membership.getProperty("namespaceId",null)))continue;
-                Node root=membership.getStartNode();
-                if(!liveInScope(root,OBJECT))continue;
-                String id=CoreRepository.id(root);
-                if((scan.firstId()==null||id.compareTo(scan.firstId())>=0)&&contained(root))roots.put(id,root);
-            }
-        }
-        return roots.values().stream();
-    }
-
-    private Stream<Binding> expandImplicit(ExecutionPlan plan,Node root,Map<String,Object> raw,ImplicitTraversal traversal,
-            Runnable check,boolean deferGeometry) {
-        var rootBinding=new LinkedHashMap<String,Node>();
-        rootBinding.put(plan.bindings().keySet().iterator().next(),root);
-        Stream<LinkedHashMap<String,Node>> combinations=Stream.of(rootBinding);
-        for(ImplicitRoute route:plan.implicitRoutes()) {
-            List<Node> candidates=traversal.reachable(root,route);
-            combinations=combinations.flatMap(row->candidates.stream().map(candidate->{
-                check.run();
-                var copy=new LinkedHashMap<>(row);
-                copy.put(route.binding(),candidate);
-                return copy;
-            }));
-        }
-        return combinations.map(objects->binding(objects,raw,check,deferGeometry));
-    }
     private final class ImplicitTraversal {
         private final Runnable check;
-        private final Map<Node,Map<String,Set<Node>>> adjacency=new HashMap<>();
+        private final Map<Node,Map<String,List<Node>>> adjacency=new HashMap<>();
         private final Map<Node,Optional<String>> classIds=new HashMap<>();
         private int cachedNeighbors;
 
         ImplicitTraversal(Runnable check) {this.check=check;}
 
-        private Map<String,Set<Node>> neighbors(Node node) {
+        Stream<Map<String,Node>> expand(ExecutionPlan plan,Node root) {
+            String rootClass=CoreRepository.id(core.objectClass(root));
+            var paths=plan.routes().byRoot().get(rootClass);
+            var intermediates=new HashSet<String>();
+            for(var path:paths.values())for(Step step:path)intermediates.addAll(step.parents());
+            // Class UUIDs retain hidden witnesses. Only o0, o1, ... contribute to row identity.
+            Set<Map<String,Node>> rows=Set.of(Map.of("o0",root,rootClass,root));
+            Map<String,Set<Node>> reachable=null;
+            for(var binding:plan.bindings().entrySet()) {
+                String variable=binding.getKey();
+                if(variable.equals("o0"))continue;
+                Selection selection=binding.getValue();
+                var next=new HashSet<Map<String,Node>>();
+                for(String target:selection.classIds()) {
+                    check.run();
+                    List<Step> path=paths.get(target);
+                    if(path==null) {
+                        if(reachable==null)reachable=reachable(root,plan.routes().maxHops());
+                        for(var row:rows)extend(next,row,variable,reachable.getOrDefault(target,Set.of()),selection.objectIds());
+                        continue;
+                    }
+                    if(path.isEmpty()) {
+                        for(var row:rows)put(next,row,variable,null);
+                        continue;
+                    }
+                    Set<Map<String,Node>> partial=rows;
+                    for(Step step:path) {
+                        // Only intermediate Classes need a shared slot. Independent aliases of a leaf
+                        // can choose different Objects from the same concrete parent.
+                        boolean shared=intermediates.contains(step.classId());
+                        var extended=new HashSet<Map<String,Node>>();
+                        for(var row:partial) {
+                            check.run();
+                            if(row.containsKey(step.classId())) {
+                                extended.add(row);
+                                continue;
+                            }
+                            var candidates=new HashSet<Node>();
+                            for(String parent:step.parents()) {
+                                Node node=row.get(parent);
+                                if(node!=null)candidates.addAll(neighbors(node).getOrDefault(step.classId(),List.of()));
+                            }
+                            if(shared)extend(extended,row,step.classId(),candidates,null);
+                            else extend(extended,row,variable,candidates,selection.objectIds());
+                        }
+                        partial=extended;
+                    }
+                    if(!intermediates.contains(target)) {
+                        next.addAll(partial);
+                        continue;
+                    }
+                    for(var row:partial) {
+                        Node object=row.get(target);
+                        if(object!=null&&selection.objectIds()!=null&&!selection.objectIds().contains(CoreRepository.id(object)))object=null;
+                        put(next,row,variable,object);
+                    }
+                }
+                if(selection.classIds().isEmpty())for(var row:rows)put(next,row,variable,null);
+                rows=next;
+            }
+            var unique=new HashSet<Map<String,Node>>();
+            for(var row:rows) {
+                check.run();
+                var selected=new LinkedHashMap<String,Node>();
+                for(String key:plan.bindings().keySet())selected.put(key,row.get(key));
+                unique.add(selected);
+            }
+            return unique.stream().filter(row->!row.containsValue(null)||unique.stream().noneMatch(other->{
+                check.run();
+                // Distinct tuples agreeing on every non-null binding strictly extend this fragment.
+                return other!=row&&row.entrySet().stream().allMatch(e->e.getValue()==null||e.getValue().equals(other.get(e.getKey())));
+            })).sorted((a,b)->{
+                check.run();
+                for(String key:plan.bindings().keySet()) {
+                    int cmp=Comparator.nullsLast(Comparator.comparing(CoreRepository::id)).compare(a.get(key),b.get(key));
+                    if(cmp!=0)return cmp;
+                }
+                return 0;
+            });
+        }
+        private void extend(Set<Map<String,Node>> out,Map<String,Node> row,String key,Set<Node> candidates,Set<String> ids) {
+            boolean matched=false;
+            for(Node candidate:candidates) {
+                check.run();
+                if(ids!=null&&!ids.contains(CoreRepository.id(candidate)))continue;
+                put(out,row,key,candidate);
+                matched=true;
+            }
+            if(!matched)put(out,row,key,null);
+        }
+        private void put(Set<Map<String,Node>> out,Map<String,Node> row,String key,Node object) {
+            check.run();
+            var copy=new HashMap<>(row);
+            copy.put(key,object);
+            out.add(copy);
+        }
+
+        private Map<String,List<Node>> neighbors(Node node) {
             var found=adjacency.get(node);
             if(found!=null)return found;
-            var byClass=new HashMap<String,Set<Node>>();
+            var byClass=new HashMap<String,List<Node>>();
             try(var edges=node.getRelationships(RELATED_TO)) {
                 for(Relationship edge:edges) {
                     check.run();
                     if(!namespace.equals(edge.getProperty("namespaceId",null)))continue;
                     Node other=edge.getOtherNode(node);
-                    if(!liveInScope(other,OBJECT))continue;
-                    Relationship membership=core.membership(other);
-                    if(membership==null||!namespace.equals(membership.getProperty("namespaceId",null)))continue;
-                    Node clazz=membership.getEndNode();
+                    if(!liveInScope(other,OBJECT)||!contained(other))continue;
+                    Node clazz=memberClass(other);
+                    if(clazz==null)continue;
                     if(classIds.size()>=CACHED_NEIGHBORS)classIds.clear();
                     classIds.computeIfAbsent(clazz,key->liveInScope(key,CLASS)&&contained(key)
                         ?Optional.of(CoreRepository.id(key)):Optional.empty()).ifPresent(id->
-                        byClass.computeIfAbsent(id,key->new HashSet<>()).add(other));
+                        byClass.computeIfAbsent(id,key->new ArrayList<>()).add(other));
                 }
             }
-            int cost=1+byClass.values().stream().mapToInt(Set::size).sum();
+            int cost=1+byClass.values().stream().mapToInt(List::size).sum();
             if(cost<=CACHED_NEIGHBORS) {
                 if(cachedNeighbors+cost>CACHED_NEIGHBORS) {
                     adjacency.clear();
@@ -126,31 +215,33 @@ public final class GetQueryRepository {
             return byClass;
         }
 
-        private List<Node> reachable(Node root,ImplicitRoute route) {
-            if(route.layers().isEmpty())return Collections.singletonList(null);
-            Set<Node> frontier=Set.of(root);
-            for(List<String> classes:route.layers()) {
-                var next=new HashSet<Node>();
-                for(Node node:frontier) {
-                    var neighbors=neighbors(node);
-                    for(String clazz:classes) {
-                        check.run();
-                        for(Node candidate:neighbors.getOrDefault(clazz,Set.of())) {
-                            check.run();
-                            next.add(candidate);
-                        }
+        private Map<String,Set<Node>> reachable(Node root,Integer maxHops) {
+            var found=new HashMap<String,Set<Node>>();
+            // The old positive-length connectivity predicate can reach the root itself
+            // only by a real cycle, never by traversing one edge out and straight back.
+            record Visit(Node first,int depth) {}
+            var visited=new HashMap<Node,Visit>();
+            visited.put(root,new Visit(null,0));
+            var queue=new ArrayDeque<Node>();
+            queue.add(root);
+            while(!queue.isEmpty()) {
+                Node node=queue.remove();
+                Visit from=visited.get(node);
+                int depth=from.depth()+1;
+                if(maxHops!=null&&depth>maxHops)break;
+                for(var group:neighbors(node).entrySet())for(Node other:group.getValue()) {
+                    check.run();
+                    Visit old=visited.putIfAbsent(other,new Visit(node.equals(root)?other:from.first(),depth));
+                    if(old==null) {
+                        queue.add(other);
+                        found.computeIfAbsent(group.getKey(),k->new HashSet<>()).add(other);
+                    } else if((node.equals(root)||!other.equals(root)&&!from.first().equals(old.first()))
+                            &&(maxHops==null||depth+old.depth()<=maxHops)) {
+                        found.computeIfAbsent(CoreRepository.id(core.objectClass(root)),k->new HashSet<>()).add(root);
                     }
                 }
-                if(next.isEmpty())return Collections.singletonList(null);
-                frontier=next;
             }
-            List<Node> candidates=frontier.stream().filter(this::isContained).sorted(Comparator.comparing(CoreRepository::id)).toList();
-            return candidates.isEmpty()?Collections.singletonList(null):candidates;
-        }
-
-        private boolean isContained(Node node) {
-            check.run();
-            return contained(node);
+            return found;
         }
     }
     private boolean liveInScope(Node node,Label label) {
@@ -163,7 +254,9 @@ public final class GetQueryRepository {
     private Binding binding(Map<String,Node> objects,Map<String,Object> raw,Runnable check,boolean deferGeometry) {
         var ids=objects.values().stream().map(node->node==null?null:CoreRepository.id(node)).toList();
         var fields=new HashMap<Field,Cell>();
-        return new Binding(objects,field->fields.computeIfAbsent(field,f->{
+        var classes=new HashMap<String,String>();
+        objects.forEach((key,node)->{if(node!=null)classes.put(key,CoreRepository.id(core.objectClass(node)));});
+        return new Binding(objects,classes,field->fields.computeIfAbsent(field,f->{
             check.run();
             Node descriptor=descriptor(objects.get(f.binding()),f.name());
             Object value=descriptor==null?null:core.descriptorValue(descriptor,f.type());

@@ -431,6 +431,120 @@ class OperationAttemptTest {
         assertEquals(Map.of("Score",8L),ValueCodec.map(updated.get("entity")).get("descriptors"));
     }
 
+    private Map<String,Object> queryPage(Actor actor,String query,Map<String,Object> parameters,Map<String,Object> options) {
+        return ValueCodec.map(cypher(actor.control,
+            "CALL deposit.get.queryPage($query, $parameters, $options, $token) YIELD data RETURN data",
+            Json.map("query",query,"parameters",parameters,"options",options,"token",actor.token)).get("data"));
+    }
+    private List<Map<String,Object>> queryRows(Actor actor,String query) {
+        return ((List<?>)queryPage(actor,query,Map.of(),Map.of()).get("rows")).stream().map(ValueCodec::map).toList();
+    }
+    private Object queryObject(Actor actor,String clazz,String name) {
+        return tracked(actor,actor.namespace,"deposit.create.object",List.of(clazz,
+            name==null?Map.of():Map.of("descriptors",Map.of("Name",name)))).get("id");
+    }
+    private void connect(Actor actor,Object from,Object to) {
+        tracked(actor,actor.namespace,"deposit.create.relationship",List.of(from,to,"link",Map.of()));
+    }
+
+    @Test void correlatedQueryBranchesRetainTheirFeature() {
+        Actor actor=actor();
+        for(String name:List.of("Area","Feature","Find","Sample"))tracked(actor,actor.namespace,"deposit.create.class",
+            List.of(name,Map.of("descriptors",List.of(Map.of("name","Name","type","String")))));
+        Object area=queryObject(actor,"Area","linked");
+        queryObject(actor,"Area","empty");
+        var features=new ArrayList<Object>();
+        var finds=new ArrayList<Object>();
+        for(int i=1;i<=3;i++) {
+            Object feature=queryObject(actor,"Feature","f"+i);
+            features.add(feature);
+            connect(actor,area,feature);
+            connect(actor,feature,queryObject(actor,"Sample","s"+i));
+            if(i<3) {
+                Object find=queryObject(actor,"Find","same");
+                finds.add(find);
+                connect(actor,feature,find);
+            }
+        }
+        for(String middle:List.of("Feature.Name, ","")) {
+            var rows=queryRows(actor,"SELECT Area.Name, "+middle+"Find.Name, Sample.Name ORDER BY Sample.Name");
+            assertEquals(4,rows.size());
+            for(int i=0;i<4;i++) {
+                var values=ValueCodec.map(rows.get(i).get("values"));
+                var targets=ValueCodec.map(rows.get(i).get("targets"));
+                assertEquals(i<3?"linked":"empty",values.get("Area.Name"));
+                assertEquals(i<3?"s"+(i+1):null,values.get("Sample.Name"));
+                if(!middle.isEmpty())assertEquals(i<3?"f"+(i+1):null,values.get("Feature.Name"));
+                assertEquals(i<2?Map.of("objectId",finds.get(i),"descriptor","Name"):null,targets.get("Find.Name"));
+            }
+        }
+        var pair=queryRows(actor,"SELECT Area.Name, OBJ('"+features.get(0)+"') AS a, OBJ('"+features.get(1)+"') AS b WHERE Area.Name='linked'");
+        assertEquals(1,pair.size());
+        var targets=ValueCodec.map(pair.getFirst().get("targets"));
+        assertEquals(features.get(0),ValueCodec.map(targets.get("a")).get("objectId"));
+        assertEquals(features.get(1),ValueCodec.map(targets.get("b")).get("objectId"));
+        String cycle="SELECT Area AS a, Area AS b WHERE a.Name='linked'";
+        assertNull(ValueCodec.map(queryRows(actor,cycle).getFirst().get("targets")).get("b"));
+        connect(actor,features.getLast(),finds.getFirst());
+        var cycleTargets=ValueCodec.map(queryRows(actor,cycle).getFirst().get("targets"));
+        assertEquals(area,ValueCodec.map(cycleTargets.get("b")).get("objectId"));
+        assertEquals(3,queryRows(actor,"SELECT Area.Name, Find.Name").size());
+        assertEquals(1,queryRows(actor,"SELECT Area.Name WHERE Area-link->OBJ('"+features.getFirst()+"')").size());
+        assertTrue(queryRows(actor,"SELECT Area.Name WHERE OBJ('"+features.getFirst()+"')-link->Area").isEmpty());
+    }
+
+    @Test void wildcardAndUuidSelectionsUseScopedDeclarations() {
+        Actor actor=actor();
+        var name=Map.of("name","Name","type","String");
+        tracked(actor,actor.namespace,"deposit.create.class",List.of("Area",Map.of("descriptors",List.of(name,Map.of("name","N","type","Integer")))));
+        tracked(actor,actor.namespace,"deposit.create.class",List.of("Find",Map.of("descriptors",List.of(name))));
+        var empty=queryPage(actor,"SELECT *.*",Map.of(),Map.of());
+        assertEquals(List.of(),empty.get("rows"));
+        assertEquals(Set.of(Map.of("name","Area.Name","type","String"),Map.of("name","Area.N","type","Integer"),
+            Map.of("name","Find.Name","type","String")),new HashSet<>((List<?>)empty.get("columns")));
+        Object area=queryObject(actor,"Area","a"),find=queryObject(actor,"Find","b");
+        assertEquals(2,queryRows(actor,"SELECT *").size());
+        assertEquals(2,queryRows(actor,"SELECT *.Name").size());
+        var sparse=queryRows(actor,"SELECT Area.*").getFirst();
+        assertEquals(false,ValueCodec.map(sparse.get("presence")).get("Area.N"));
+        assertEquals(Map.of("objectId",area,"descriptor","N"),ValueCodec.map(sparse.get("targets")).get("Area.N"));
+        var all=queryPage(actor,"SELECT *.* ORDER BY Area.Name",Map.of(),Map.of());
+        assertEquals(empty.get("columns"),all.get("columns"));
+        var rows=(List<?>)all.get("rows");
+        assertEquals(2,rows.size());
+        assertEquals(Json.map("Area.Name",true,"Area.N",false,"Find.Name",false),ValueCodec.map(rows.getFirst()).get("presence"));
+        assertNull(ValueCodec.map(ValueCodec.map(rows.getLast()).get("targets")).get("Area.N"));
+        assertEquals(rows,queryPage(actor,"SELECT OBJ($ids).* ORDER BY Area.Name",
+            Map.of("ids",List.of(area,find,area,UUID.randomUUID().toString())),Map.of()).get("rows"));
+        assertEquals(rows,queryRows(actor,"SELECT OBJ('"+area+"','"+find+"').* ORDER BY Area.Name"));
+        for(Object ids:List.of(area,List.of(area))) {
+            var selected=(List<?>)queryPage(actor,"SELECT OBJ($ids) AS a, a.Name AS label",Map.of("ids",ids),Map.of()).get("rows");
+            assertEquals(1,selected.size());
+            assertEquals("a",ValueCodec.map(ValueCodec.map(selected.getFirst()).get("values")).get("label"));
+        }
+        Actor other=actor();
+        assertEquals(List.of(),queryPage(other,"SELECT OBJ($id).*",Map.of("id",area),Map.of()).get("rows"));
+    }
+
+    @Test void automaticRoutesCanExceedSixteenHops() {
+        Actor actor=actor();
+        Object previous=null;
+        for(int i=0;i<=17;i++) {
+            String name="Step"+i;
+            tracked(actor,actor.namespace,"deposit.create.class",List.of(name,Map.of()));
+            Object current=queryObject(actor,name,null);
+            if(previous!=null)connect(actor,previous,current);
+            previous=current;
+        }
+        String query="SELECT Step0, Step17";
+        var rows=queryRows(actor,query);
+        assertEquals(1,rows.size());
+        assertEquals(previous,ValueCodec.map(ValueCodec.map(rows.getFirst().get("targets")).get("Step17")).get("objectId"));
+        var limited=(List<?>)queryPage(actor,query,Map.of(),Map.of("maxHops",16L)).get("rows");
+        assertEquals(1,limited.size());
+        assertEquals(Map.of("Step0",true,"Step17",false),ValueCodec.map(limited.getFirst()).get("presence"));
+    }
+
     @Test void typedQueryPagesBindTheCursorAndTerminateAtTheDeadline() throws Exception {
         Actor actor=actor();
         tracked(actor,actor.namespace,"deposit.create.class",
@@ -461,22 +575,24 @@ class OperationAttemptTest {
         assertEquals(Set.of("values","presence","targets"),seven.keySet());
         assertEquals(Map.of("score",Map.of("objectId",root.get("id"),"descriptor","Score")),seven.get("targets"));
         params.put("options",Map.of("pageSize",2L,"cursor",first.get("nextCursor"),"maxHops",16L));
+        assertCypherError("VALIDATION_FAILED",()->cypher(actor.control,page,params));
+        params.put("options",Map.of("pageSize",2L,"cursor",first.get("nextCursor")));
         var second=ValueCodec.map(cypher(actor.control,page,params).get("data"));
         assertEquals(2L,ValueCodec.map(ValueCodec.map(((List<?>)second.get("rows")).getFirst()).get("values")).get("score"));
         assertNull(second.get("nextCursor"));
         assertEquals(first.get("revision"),second.get("revision"));
-        for(long previousTimeout:List.of(0L,30_000L)) {
+        for(long previousHops:List.of(16L,3L))for(long previousTimeout:List.of(0L,30_000L)) {
             try(var tx=database.beginTransaction(KernelTransaction.Type.EXPLICIT,LoginContext.AUTH_DISABLED,actor.control.info())) {
                 var context=new RequestContext(tx,Map.of("token",actor.token));
                 var oldCursor=CursorCodec.decode(context,(String)first.get("nextCursor"));
                 oldCursor.put("offset",1L);
                 if(previousTimeout>0)oldCursor.put("expires",1L);
-                oldCursor.put("hash",Json.hash(Json.write(Json.map("query",query,"parameters",Map.of(),"maxHops",3L,"timeoutMs",previousTimeout))));
+                oldCursor.put("hash",Json.hash(Json.write(Json.map("query",query,"parameters",Map.of(),"maxHops",previousHops,"timeoutMs",previousTimeout))));
                 params.put("options",Map.of("pageSize",1L,"cursor",CursorCodec.encode(context,oldCursor)));
             }
             var continued=ValueCodec.map(cypher(actor.control,page,params).get("data"));
             assertEquals(7L,ValueCodec.map(ValueCodec.map(((List<?>)continued.get("rows")).getFirst()).get("values")).get("score"));
-            params.put("options",Map.of("pageSize",1L,"cursor",continued.get("nextCursor"),"maxHops",3L));
+            params.put("options",Map.of("pageSize",1L,"cursor",continued.get("nextCursor"),"maxHops",previousHops));
             var last=ValueCodec.map(cypher(actor.control,page,params).get("data"));
             assertEquals(second.get("rows"),last.get("rows"));
             assertNull(last.get("nextCursor"));

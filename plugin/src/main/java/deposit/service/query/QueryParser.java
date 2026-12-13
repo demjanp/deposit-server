@@ -5,13 +5,18 @@ import java.util.*;
 
 /** Complete DQL grammar. Quoted names and literals are distinct token categories. */
 public final class QueryParser {
-    public record Ref(String object,String field) {}
+    public record Selector(String name,Object ids) {
+        public Selector(String name){this(name,null);}
+    }
+    public record Ref(Selector selector,String field,boolean allFields) {
+        public boolean objectOnly(){return field==null&&!allFields;}
+    }
     public record Select(Ref ref,String function,boolean distinct,Double percentile,String alias) {}
     public record Order(Ref ref,boolean descending) {}
     public sealed interface Expr permits Logic,Predicate,Relation {}
     public record Logic(String op,Expr left,Expr right) implements Expr {}
     public record Predicate(Ref ref,String op,Object value) implements Expr {}
-    public record Relation(String left,String right,String label,int min,int max,int direction) implements Expr {}
+    public record Relation(Selector left,Selector right,String label,int min,int max,int direction) implements Expr {}
     public record Parameter(String name) {}
     public record ParsedQuery(boolean distinct,List<Select> select,Expr where,List<Order> order) {}
     private record Token(String text,String kind,int offset) {}
@@ -48,15 +53,37 @@ public final class QueryParser {
     private Expr and(){var items=new ArrayList<Expr>();items.add(not());while(take("AND"))items.add(not());return combine("AND",items,0,items.size());}
     private Expr combine(String op,List<Expr> items,int from,int to){if(to-from==1)return items.get(from);int middle=(from+to)/2;return new Logic(op,combine(op,items,from,middle),combine(op,items,middle,to));}
     private Expr not(){if(++depth>128)throw limit();try{if(take("NOT"))return new Logic("NOT",not(),null);if(take("(")){Expr e=or();expect(")");return e;}return predicate();}finally{depth--;}}
-    private Expr predicate(){Ref ref=ref();if(ref.field==null&&(is("-")||is("<-"))){boolean incoming=take("<-");if(!incoming)expect("-");String label=null;if(peek().kind.equals("id")||peek().kind.equals("name"))label=name();int min=1,max=1;
+    private Expr predicate(){Ref ref=ref();if(ref.objectOnly()&&(is("-")||is("<-"))){boolean incoming=take("<-");if(!incoming)expect("-");String label=null;if(peek().kind.equals("id")||peek().kind.equals("name"))label=name();int min=1,max=1;
             if(take("*")){min=hop();expect("..");max=hop();if(min<1||max<min)throw invalid("Path bounds must be positive and ordered");}
-            boolean outgoing=take("->");if(!outgoing)expect("-");if(incoming&&outgoing)throw invalid("Invalid relationship direction");return new Relation(ref.object,name(),label,min,max,incoming?-1:outgoing?1:0);}
+            boolean outgoing=take("->");if(!outgoing)expect("-");if(incoming&&outgoing)throw invalid("Invalid relationship direction");return new Relation(ref.selector,selector(),label,min,max,incoming?-1:outgoing?1:0);}
         if(take("IS")){boolean neg=take("NOT");String op=take("NULL")?"NULL":take("MISSING")?"MISSING":null;if(op==null)throw invalid("Expected NULL or MISSING");return new Predicate(ref,"IS "+(neg?"NOT ":"")+op,null);}
         String op=next().text;if(!Set.of("=","<>","!=",">",">=","<","<=","IN").contains(op))throw invalid("Expected comparison");return new Predicate(ref,op,value());}
     private int hop(){Token t=next();if(!t.kind.equals("number")||!t.text.matches("[0-9]+"))throw invalid("Expected integer hop bound");try{return Integer.parseInt(t.text);}catch(NumberFormatException e){throw invalid("Hop bound too large");}}
     private Object value(){if(++depth>128)throw limit();try{if(take("$"))return new Parameter(alias());if(take("NULL"))return null;if(take("TRUE"))return true;if(take("FALSE"))return false;if(take("[")){var list=new ArrayList<Object>();if(!take("]")){do{list.add(value());}while(take(","));expect("]");}return list;}if(peek().kind.equals("string"))return next().text;return number();}finally{depth--;}}
     private Number number(){String sign=take("-")?"-":take("+")?"+":"";Token t=next();if(!t.kind.equals("number"))throw invalid("Expected value");try{String s=sign+t.text;if(s.matches("[+-]?[0-9]+"))return Long.valueOf(s);double v=Double.parseDouble(s);if(!Double.isFinite(v))throw invalid("Nonfinite number");return v;}catch(NumberFormatException e){throw invalid("Number out of range");}}
-    private Ref ref(){String object=name();return new Ref(object,take(".")?name():null);}
+    private Selector selector() {
+        if(take("*"))return new Selector(null);
+        if(!is("OBJ")||!tokens.get(at+1).text.equals("("))return new Selector(name());
+        next();
+        expect("(");
+        Object ids;
+        if(take("$"))ids=new Parameter(alias());
+        else {
+            var literals=new ArrayList<String>();
+            do {
+                if(!peek().kind.equals("string"))throw invalid("Expected UUID string");
+                literals.add(next().text);
+            } while(take(","));
+            ids=List.copyOf(literals);
+        }
+        expect(")");
+        return new Selector(null,ids);
+    }
+    private Ref ref() {
+        Selector selector=selector();
+        boolean dotted=take("."),all=dotted&&take("*");
+        return new Ref(selector,dotted&&!all?name():null,all);
+    }
     private String name(){Token t=next();if(!Set.of("name","id").contains(t.kind)||t.kind.equals("id")&&Set.of("SELECT","WHERE","ORDER","BY","AS","AND","OR","NOT","IS","NULL","TRUE","FALSE","IN","ASC","DESC","DISTINCT").contains(t.text))throw invalid("Expected identifier at "+t.offset);return t.text;}
     private String alias(){Token t=peek();if(!t.kind.equals("id"))throw invalid("Alias must be an unquoted identifier");return name();}
     private Token peek(){return tokens.get(at);}private Token next(){Token t=peek();if(at<tokens.size()-1)at++;return t;}
