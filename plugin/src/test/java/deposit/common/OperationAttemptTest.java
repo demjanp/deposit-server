@@ -1126,6 +1126,7 @@ class OperationAttemptTest {
         assertTrue(Files.exists(staged));
         connections.remove(a.execution);
         server.storage.recover();
+        maintainUpload(partial);
         server.storage.recover();
         assertFalse(Files.exists(staged));
         assertTrue(server.storage.content.exists(resource));
@@ -1287,6 +1288,7 @@ class OperationAttemptTest {
         management.registerTransactionEventListener("neo4j",server);
         server.storage.recover();
         server.markReadyForTesting();
+        maintainUpload(upload);
 
         Actor renewed=renew(a);
         var status=status(renewed,id,a.namespace);
@@ -1331,6 +1333,7 @@ class OperationAttemptTest {
         }
         connections.remove(a.execution);
         server.storage.recover();
+        maintainUpload(upload);
         server.storage.recover();
         assertTrue(server.storage.content.exists(resource));
         assertTrue(Files.isRegularFile(server.storage.files.root.resolve("admission").resolve(admission+".json")));
@@ -1882,6 +1885,7 @@ class OperationAttemptTest {
         assertEquals("FAILED_ROLLED_BACK",state(status(a,id,a.namespace)));
         new OperationMaintenance(server,database).tick();
         server.storage.recover();
+        maintainUpload(upload);
         server.storage.recover();
         assertFalse(server.storage.content.exists(resource));
     }
@@ -1904,6 +1908,7 @@ class OperationAttemptTest {
         assertThrows(ExceptionHandler.DepositException.class,()->begin(a,operationId(clock.get()),a.namespace,chunk,part));
         new OperationMaintenance(server,database).tick();
         server.storage.recover();
+        maintainUpload(upload);
         assertFalse(Files.exists(staged));
         assertEquals("complete",status(a,id,a.namespace).get("cleanupState"));
     }
@@ -2778,6 +2783,12 @@ class OperationAttemptTest {
                 if("manifest.json".equals(entry.getName()))return Json.read(new String(zip.readAllBytes(),java.nio.charset.StandardCharsets.UTF_8));
         }
         throw new AssertionError("Exchange ZIP has no manifest");
+    }
+
+    // The fixture runs without the scheduled StorageManager worker.
+    private void maintainUpload(String upload) {
+        var jobs=new StorageMaintenanceJobs(server,database,server.storage.files,()->server.storage.content,message->{});
+        jobs.process(server.storage.transfers.transfer(upload).resource());
     }
 
     private String beginResource(Actor a) {

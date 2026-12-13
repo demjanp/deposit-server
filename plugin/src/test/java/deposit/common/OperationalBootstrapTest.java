@@ -52,7 +52,7 @@ class OperationalBootstrapTest {
             assertTrue(missing.getMessage().contains("Operational storage is missing"));
             assertFalse(Files.exists(emptyRoot.resolve("operational")));
             var otherManagement = new DatabaseManagementServiceBuilderImplementation(directory.resolve("other-database"),
-                type -> type != DepositExtension.class).build();
+                type -> type != DepositExtension.class && type != MachineSingleton.class).build();
             try {
                 var otherDatabase = (GraphDatabaseAPI)otherManagement.database("neo4j");
                 var mismatch = assertThrows(java.io.IOException.class, () -> new OperationalStore(root, otherDatabase, null));
@@ -77,7 +77,8 @@ class OperationalBootstrapTest {
                 }
                 return values;
             });
-            assertEquals(List.of("wal", "1", "2", "1000"), settings);
+            // OperationalStore.waitForBusy installs a handler in place of SQLite's fixed timeout.
+            assertEquals(List.of("wal", "1", "2", "0"), settings);
             server.storage.operational.write(0,connection->{
                 try(var sql=connection.createStatement()) {
                     sql.execute("DROP TABLE import_clone_pairs");
