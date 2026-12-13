@@ -194,11 +194,11 @@
       "supplemental": [
         {
           "path": "LICENSE",
-          "sha256": "ceba3e963f8af1fd11b4397f0330dd7b89c88c9499a002297f4cdc91702d25db",
+          "sha256": "4016c2cc09ca0f0d957738c0ba412510ca20ef54680612c112aa8d97e69163ff",
           "kind": "projectLicenseText",
           "source": {
             "url": "repository:LICENSE",
-            "sha256": "ceba3e963f8af1fd11b4397f0330dd7b89c88c9499a002297f4cdc91702d25db"
+            "sha256": "4016c2cc09ca0f0d957738c0ba412510ca20ef54680612c112aa8d97e69163ff"
           }
         }
       ]
