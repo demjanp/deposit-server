@@ -6,12 +6,13 @@ import deposit.common.QueryContracts.Cell;
 import deposit.repository.GetQueryRepository;
 import java.util.*;
 import java.util.stream.*;
+import org.neo4j.graphdb.Node;
 import static deposit.service.query.QueryTranslator.*;
 import static deposit.service.query.QueryValues.*;
 
 /** Typed operations shared by native streams and portable pages. */
 public final class QueryExecution {
-    public record Row(List<Cell> cells,List<String> ids,String groupKey) {}
+    public record Row(List<Cell> cells,List<String> ids,String groupKey,Map<Node,Object> decodedDescriptors) {}
     private final QueryPlan plan;private final Runnable check;
     private final GetQueryRepository repository;
     public QueryExecution(QueryPlan plan,GetQueryRepository repository,Runnable check){
@@ -42,7 +43,7 @@ public final class QueryExecution {
             if(plan.collect&&p.field()==null)cells.add(new Cell(p.type(),portable(p.type(),binding.raw().get("a0")),true));
             else cells.add(cell(p,binding));
         }
-        return new Row(cells,binding.ids(),null);
+        return new Row(cells,binding.ids(),null,binding.decodedDescriptors());
     }
     private String groupKey(Binding binding){
         var keys=new ArrayList<Cell>();
@@ -88,7 +89,9 @@ public final class QueryExecution {
                     cells.add(new Cell(p.type(),portable(p.type(),value),true));
                 }
             }
-            return new Row(cells,List.of(),entry.getKey());
+            Binding representative=entry.getValue();
+            return new Row(cells,List.of(),entry.getKey(),
+                representative==null?Map.of():representative.decodedDescriptors());
         });
     }
     private void resolveTypes(List<Map<String,Object>> arguments){

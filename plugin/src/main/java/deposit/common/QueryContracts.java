@@ -34,9 +34,9 @@ public final class QueryContracts {
 
     /** One graph row whose fields are decoded on demand by query execution. */
     public record Binding(Map<String,Node> objects, Map<String,String> classes, java.util.function.Function<Field,Cell> field,
-                          Map<String,Object> raw, List<String> ids) {
+                          Map<String,Object> raw, List<String> ids, Map<Node,Object> decodedDescriptors) {
         public Binding(Map<String,Node> objects,java.util.function.Function<Field,Cell> field,Map<String,Object> raw,List<String> ids) {
-            this(objects,Map.of(),field,raw,ids);
+            this(objects,Map.of(),field,raw,ids,Map.of());
         }
         public Binding(Map<String,Node> objects,Map<Field,Cell> fields,Map<String,Object> raw,List<String> ids) {
             this(objects,fields::get,raw,ids);

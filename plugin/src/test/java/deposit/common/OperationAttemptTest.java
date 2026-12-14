@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import deposit.common.Results.DataRow;
 import deposit.repository.CoreRepository;
+import deposit.repository.GetQueryRepository;
 import deposit.repository.GeometryRepository;
 import deposit.repository.HistoryRepository;
 import deposit.repository.OperationRepository;
@@ -782,6 +783,38 @@ class OperationAttemptTest {
         var missing=tracked(actor,actor.namespace,"deposit.create.object",List.of("Sample",Map.of())).get("id");
         var explicit=tracked(actor,actor.namespace,"deposit.create.object",
             List.of("Sample",Map.of("descriptors",Json.map("Name",null)))).get("id");
+        var expectedObjects=new HashMap<Object,Map<String,Object>>();
+        try(var tx=database.beginTx()) {
+            var core=new CoreRepository(tx,ZonedDateTime.now());
+            var context=new RequestContext(tx,Map.of("token",actor.token));
+            context.namespaceId=actor.namespace;
+            var repository=new GetQueryRepository(context);
+            repository.schema("Sample");
+            for(Node object:core.nodes("Object",Map.of("namespaceId",actor.namespace))) {
+                var expected=core.data(object);
+                expectedObjects.put(CoreRepository.id(object),expected);
+                // Cypher can reorder map keys, so compare insertion order before transport.
+                var actual=repository.portable(object,Map.of(),()->{});
+                assertEquals(List.copyOf(ValueCodec.map(expected.get("descriptors")).keySet()),
+                    List.copyOf(ValueCodec.map(actual.get("descriptors")).keySet()));
+            }
+        }
+        for(String query:List.of("SELECT Sample","SELECT Sample, Sample.*",
+                "SELECT Sample.Name, Sample WHERE Sample.Name IS NOT MISSING GROUP BY Sample")) {
+            var projected=queryRows(actor,query);
+            assertEquals(query.contains("WHERE")?3:4,projected.size());
+            for(var row:projected) {
+                var values=ValueCodec.map(row.get("values"));
+                var object=ValueCodec.map(values.get("Sample"));
+                var expected=expectedObjects.get(object.get("id"));
+                assertEquals(expected,object);
+                var descriptors=ValueCodec.map(object.get("descriptors"));
+                if(values.containsKey("Sample.Name")) {
+                    assertEquals(descriptors.get("Name"),values.get("Sample.Name"));
+                    assertEquals(descriptors.containsKey("Name"),ValueCodec.map(row.get("presence")).get("Sample.Name"));
+                }
+            }
+        }
         String page="CYPHER 25 CALL deposit.get.queryPage($query, {}, $options, $token) YIELD data RETURN data";
         java.util.function.Function<String,List<?>> rows=query->(List<?>)ValueCodec.map(cypher(actor.control,page,
             Json.map("query",query,"options",Map.of(),"token",actor.token)).get("data")).get("rows");

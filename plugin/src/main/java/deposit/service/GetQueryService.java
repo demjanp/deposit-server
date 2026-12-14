@@ -67,8 +67,12 @@ public final class GetQueryService extends BaseService {
         if(timer!=null)timer.cancel(false);
     }
 
-    private Stream<Row> execute(long offset,boolean deferGeometry) {
-        var bindings=repository.execute(plan.executionPlan(),this::checkLive,deferGeometry);
+    private Stream<Row> execute(long offset,boolean deferGeometry,boolean page) {
+        var objectBindings=new HashSet<String>();
+        if(page)for(var projection:plan.projections) {
+            if("Object".equals(projection.type()))objectBindings.add(projection.binding());
+        }
+        var bindings=repository.execute(plan.executionPlan(),this::checkLive,deferGeometry,objectBindings);
         return new QueryExecution(plan,repository,this::checkLive).execute(bindings,offset);
     }
     private Map<String,Object> values(Row row,boolean portable) {
@@ -76,7 +80,9 @@ public final class GetQueryService extends BaseService {
         for(int i=0;i<row.cells().size();i++) {
             checkLive();
             Object value=row.cells().get(i).value();
-            data.put(plan.projections.get(i).name(),portable&&value instanceof Node node?repository.portable(node):value);
+            if(portable&&value instanceof Node node)
+                value=repository.portable(node,row.decodedDescriptors(),this::checkLive);
+            data.put(plan.projections.get(i).name(),value);
         }
         return data;
     }
@@ -154,7 +160,7 @@ public final class GetQueryService extends BaseService {
         startRead(request,false,pinnedRevision);
         prepare(request);
         try {
-            var source=execute(0,false);
+            var source=execute(0,false,false);
             var iterator=source.iterator();
             return StreamSupport.stream(new Spliterators.AbstractSpliterator<QueryRowResult>(Long.MAX_VALUE,Spliterator.ORDERED){
                 @Override public boolean tryAdvance(Consumer<? super QueryRowResult> consumer) {
@@ -224,7 +230,7 @@ public final class GetQueryService extends BaseService {
             var rows=new ArrayList<Map<String,Object>>();
             var geometryRows=new ArrayList<Map<String,Object>>();
             boolean more;
-            try(var stream=execute(offset,!geometryColumns.isEmpty())) {
+            try(var stream=execute(offset,!geometryColumns.isEmpty(),true)) {
                 var iterator=stream.iterator();
                 while(rows.size()<size&&iterator.hasNext()) {
                     var row=iterator.next();

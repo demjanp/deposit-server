@@ -9,12 +9,14 @@ import org.neo4j.graphdb.*;
 /** Owns graph reads and repository-result lifetime, always in the injected transaction. */
 public final class GetQueryRepository {
     private static final Label LIVE=Label.label("DepositLive");
+    private static final Label DESCRIPTOR=Label.label("Descriptor");
     private static final Label OBJECT=Label.label("Object"),CLASS=Label.label("Class"),NAMESPACE=Label.label("Namespace");
     private static final RelationshipType HAS_DESCRIPTOR=RelationshipType.withName("HAS_DESCRIPTOR");
     private static final RelationshipType MEMBER_OF=RelationshipType.withName("MEMBER_OF");
     private static final RelationshipType RELATED_TO=RelationshipType.withName("RELATED_TO"),CONTAINS=RelationshipType.withName("CONTAINS");
     private static final int CACHED_NEIGHBORS=32_768;
     private final Transaction tx;private final CoreRepository core;private final String namespace;
+    private final Map<String,ClassInfo> schemasById=new HashMap<>();
     public GetQueryRepository(RequestContext c){tx=c.tx;core=new CoreRepository(tx,c.timestamp);namespace=c.namespaceId;}
     public ClassInfo schema(String name) {
         Node clazz=core.find("Class",Map.of("namespaceId",namespace,"name",name));
@@ -22,10 +24,15 @@ public final class GetQueryRepository {
         return schema(clazz);
     }
     private ClassInfo schema(Node clazz) {
+        String id=CoreRepository.id(clazz);
+        ClassInfo cached=schemasById.get(id);
+        if(cached!=null)return cached;
         var types=new LinkedHashMap<String,String>();
         for(Node d:core.children(clazz,"ClassDescriptor"))
             if(d.hasLabel(LIVE)&&core.owner(d).equals(clazz))types.put((String)d.getProperty("name"),(String)d.getProperty("type"));
-        return new ClassInfo(CoreRepository.id(clazz),types);
+        var info=new ClassInfo(id,types);
+        schemasById.put(id,info);
+        return info;
     }
     public Map<String,ClassInfo> schemas(Set<String> ids,Runnable check) {
         var classes=new TreeMap<String,ClassInfo>();
@@ -60,7 +67,7 @@ public final class GetQueryRepository {
         }
         return graph;
     }
-    public Stream<Binding> execute(ExecutionPlan plan,Runnable check,boolean deferGeometry) {
+    public Stream<Binding> execute(ExecutionPlan plan,Runnable check,boolean deferGeometry,Set<String> objectBindings) {
         check.run();
         var traversal=new ImplicitTraversal(check);
         Result result=tx.execute(plan.cypher(),plan.parameters());
@@ -74,10 +81,10 @@ public final class GetQueryRepository {
         };
         Stream<Binding> bindings=StreamSupport.stream(iterator,false).onClose(result::close).flatMap(raw->{
             if(plan.routes()!=null)return traversal.expand(plan,(Node)raw.get("o0"))
-                .map(objects->binding(objects,raw,check,deferGeometry));
+                .map(objects->binding(objects,raw,check,deferGeometry,objectBindings));
             var objects=new LinkedHashMap<String,Node>();
             for(String name:plan.bindings().keySet())objects.put(name,(Node)raw.get(name));
-            return Stream.of(binding(objects,raw,check,deferGeometry));
+            return Stream.of(binding(objects,raw,check,deferGeometry,objectBindings));
         });
         if(plan.expressions()==null)return bindings;
         var source=bindings.iterator();
@@ -129,7 +136,7 @@ public final class GetQueryRepository {
                 var values=result.next();
                 int index=((Number)values.get("i")).intValue();
                 Binding b=batch.get(index);
-                matches[index]=new Binding(b.objects(),b.classes(),b.field(),values,b.ids());
+                matches[index]=new Binding(b.objects(),b.classes(),b.field(),values,b.ids(),b.decodedDescriptors());
             }
         }catch(QueryExecutionException failure){
             throw expressionError(failure);
@@ -327,9 +334,11 @@ public final class GetQueryRepository {
         Relationship owner=node.getSingleRelationship(CONTAINS,Direction.INCOMING);
         return owner!=null&&owner.getStartNode().hasLabel(NAMESPACE)&&namespace.equals(CoreRepository.id(owner.getStartNode()));
     }
-    private Binding binding(Map<String,Node> objects,Map<String,Object> raw,Runnable check,boolean deferGeometry) {
+    private Binding binding(Map<String,Node> objects,Map<String,Object> raw,Runnable check,boolean deferGeometry,
+                            Set<String> objectBindings) {
         var ids=objects.values().stream().map(node->node==null?null:CoreRepository.id(node)).toList();
         var fields=new HashMap<Field,Cell>();
+        Map<Node,Object> decoded=objectBindings.isEmpty()?Map.of():new HashMap<>();
         var classes=new HashMap<String,String>();
         objects.forEach((key,node)->{if(node!=null)classes.put(key,CoreRepository.id(core.objectClass(node)));});
         return new Binding(objects,classes,field->fields.computeIfAbsent(field,f->{
@@ -340,12 +349,14 @@ public final class GetQueryRepository {
                 if(geometry!=null&&!liveInScope(geometry,Label.label("DGeometry")))descriptor=null;
             }
             Object value=descriptor==null?null:core.descriptorValue(descriptor,f.type());
+            // Portable objects retain the stored representation, even when a cell needs normalization.
+            if(descriptor!=null&&objectBindings.contains(f.binding()))decoded.put(descriptor,value);
             if(value!=null&&f.type().equals("DResource")&&
                     new ResourceRepository(tx,core).resource(namespace,(String)ValueCodec.map(value).get("resourceId"))==null)
                 return new Cell(f.type(),null,false);
             if(!deferGeometry||!f.type().equals("DGeometry"))value=ValueCodec.normalize(f.type(),value);
             return new Cell(f.type(),value,descriptor!=null);
-        }),raw,ids);
+        }),raw,ids,decoded);
     }
     private Node descriptor(Node object,String name) {
         if(object==null)return null;
@@ -354,5 +365,31 @@ public final class GetQueryRepository {
         Relationship owner=descriptor.getSingleRelationship(HAS_DESCRIPTOR,Direction.INCOMING);
         return owner!=null&&object.equals(owner.getStartNode())?descriptor:null;
     }
-    public Map<String,Object> portable(Node object){return core.data(object);}
+    public Map<String,Object> portable(Node object,Map<Node,Object> decoded,Runnable check) {
+        var data=core.data(object,false);
+        var schema=schemasById.get(data.get("classId"));
+        var owned=new ArrayList<Node>();
+        try(var edges=object.getRelationships(Direction.OUTGOING,HAS_DESCRIPTOR)) {
+            for(var edge:edges) {
+                check.run();
+                Node descriptor=edge.getEndNode();
+                if(liveInScope(descriptor,DESCRIPTOR)&&data.get("id").equals(descriptor.getProperty("ownerId",null)))
+                    owned.add(descriptor);
+            }
+        }
+        // Match CoreRepository.children ordering, including explicitly null descriptors.
+        owned.sort(Comparator.comparing(CoreRepository::id));
+        var descriptors=new LinkedHashMap<String,Object>();
+        for(Node descriptor:owned) {
+            check.run();
+            String name=(String)descriptor.getProperty("name");
+            String type=schema.types().get(name);
+            Object value=decoded.get(descriptor);
+            if(value==null&&!decoded.containsKey(descriptor))
+                value=type==null?core.descriptorValue(descriptor):core.descriptorValue(descriptor,type);
+            descriptors.put(name,value);
+        }
+        data.put("descriptors",descriptors);
+        return data;
+    }
 }
