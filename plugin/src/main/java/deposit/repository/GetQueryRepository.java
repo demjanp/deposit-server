@@ -15,6 +15,8 @@ public final class GetQueryRepository {
     private static final RelationshipType MEMBER_OF=RelationshipType.withName("MEMBER_OF");
     private static final RelationshipType RELATED_TO=RelationshipType.withName("RELATED_TO"),CONTAINS=RelationshipType.withName("CONTAINS");
     private static final int CACHED_NEIGHBORS=32_768;
+    private static final Comparator<Node> SCHEMA_ORDER=Comparator.<Node>comparingLong(
+        n->((Number)n.getProperty("order",0L)).longValue()).thenComparing(CoreRepository::id);
     private final Transaction tx;private final CoreRepository core;private final String namespace;
     private final Map<String,ClassInfo> schemasById=new HashMap<>();
     public GetQueryRepository(RequestContext c){tx=c.tx;core=new CoreRepository(tx,c.timestamp);namespace=c.namespaceId;}
@@ -28,26 +30,30 @@ public final class GetQueryRepository {
         ClassInfo cached=schemasById.get(id);
         if(cached!=null)return cached;
         var types=new LinkedHashMap<String,String>();
-        for(Node d:core.children(clazz,"ClassDescriptor"))
+        for(Node d:core.children(clazz,"ClassDescriptor").stream().sorted(SCHEMA_ORDER).toList())
             if(d.hasLabel(LIVE)&&core.owner(d).equals(clazz))types.put((String)d.getProperty("name"),(String)d.getProperty("type"));
         var info=new ClassInfo(id,types);
         schemasById.put(id,info);
         return info;
     }
     public Map<String,ClassInfo> schemas(Set<String> ids,Runnable check) {
-        var classes=new TreeMap<String,ClassInfo>();
+        var selected=new TreeSet<>(SCHEMA_ORDER);
         if(ids==null) {
             for(Node clazz:core.nodes("Class",Map.of("namespaceId",namespace))) {
                 check.run();
-                if(liveInScope(clazz,CLASS)&&contained(clazz))classes.put((String)clazz.getProperty("name"),schema(clazz));
+                if(liveInScope(clazz,CLASS)&&contained(clazz))selected.add(clazz);
             }
         } else for(String id:ids) {
             check.run();
             Node object=core.entity("Object",namespace,id);
             if(object==null||!liveInScope(object,OBJECT)||!contained(object))continue;
             Node clazz=memberClass(object);
-            if(clazz!=null&&liveInScope(clazz,CLASS)&&contained(clazz))
-                classes.computeIfAbsent((String)clazz.getProperty("name"),k->schema(clazz));
+            if(clazz!=null&&liveInScope(clazz,CLASS)&&contained(clazz))selected.add(clazz);
+        }
+        var classes=new LinkedHashMap<String,ClassInfo>();
+        for(Node clazz:selected) {
+            check.run();
+            classes.put((String)clazz.getProperty("name"),schema(clazz));
         }
         return classes;
     }

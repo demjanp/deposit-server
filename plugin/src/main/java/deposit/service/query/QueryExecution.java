@@ -90,7 +90,7 @@ public final class QueryExecution {
                 }
             }
             Binding representative=entry.getValue();
-            return new Row(cells,List.of(),entry.getKey(),
+            return new Row(cells,representative==null?List.of():representative.ids(),entry.getKey(),
                 representative==null?Map.of():representative.decodedDescriptors());
         });
     }

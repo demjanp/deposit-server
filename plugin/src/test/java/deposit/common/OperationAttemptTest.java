@@ -675,13 +675,19 @@ class OperationAttemptTest {
 
     @Test void wildcardAndUuidSelectionsUseScopedDeclarations() {
         Actor actor=actor();
-        var name=Map.of("name","Name","type","String");
-        tracked(actor,actor.namespace,"deposit.create.class",List.of("Area",Map.of("descriptors",List.of(name,Map.of("name","N","type","Integer")))));
-        tracked(actor,actor.namespace,"deposit.create.class",List.of("Find",Map.of("descriptors",List.of(name))));
+        var name=Map.of("name","Name","type","String","order",1L);
+        var areaId=(String)tracked(actor,actor.namespace,"deposit.create.class",List.of("Area",Map.of("order",2L,
+            "descriptors",List.of(Map.of("name","N","type","Integer","order",2L),name)))).get("id");
+        var findId=(String)tracked(actor,actor.namespace,"deposit.create.class",List.of("Find",Map.of("order",1L,"descriptors",List.of(name)))).get("id");
+        var areaName=Map.of("name","Area.Name","type","String");
+        var areaN=Map.of("name","Area.N","type","Integer");
+        var findName=Map.of("name","Find.Name","type","String");
         var empty=queryPage(actor,"SELECT *.*",Map.of(),Map.of());
         assertEquals(List.of(),empty.get("rows"));
-        assertEquals(Set.of(Map.of("name","Area.Name","type","String"),Map.of("name","Area.N","type","Integer"),
-            Map.of("name","Find.Name","type","String")),new HashSet<>((List<?>)empty.get("columns")));
+        assertEquals(List.of(findName,areaName,areaN),empty.get("columns"));
+        assertEquals(List.of(areaN,findName,areaName),queryPage(actor,"SELECT Area.N, *.Name",Map.of(),Map.of()).get("columns"));
+        assertEquals(List.of(Map.of("name","Find","type","Object"),Map.of("name","Area","type","Object")),
+            queryPage(actor,"SELECT *",Map.of(),Map.of()).get("columns"));
         Object area=queryObject(actor,"Area","a"),find=queryObject(actor,"Find","b");
         assertEquals(2,queryRows(actor,"SELECT *").size());
         assertEquals(2,queryRows(actor,"SELECT *.Name").size());
@@ -694,9 +700,30 @@ class OperationAttemptTest {
         assertEquals(2,rows.size());
         assertEquals(Json.map("Area.Name",true,"Area.N",false,"Find.Name",false),ValueCodec.map(rows.getFirst()).get("presence"));
         assertNull(ValueCodec.map(ValueCodec.map(rows.getLast()).get("targets")).get("Area.N"));
-        assertEquals(rows,queryPage(actor,"SELECT OBJ($ids).* ORDER BY Area.Name",
-            Map.of("ids",List.of(area,find,area,UUID.randomUUID().toString())),Map.of()).get("rows"));
+        var subset=queryPage(actor,"SELECT OBJ($ids).* ORDER BY Area.Name",
+            Map.of("ids",List.of(area,find,area,UUID.randomUUID().toString())),Map.of());
+        assertEquals(all.get("columns"),subset.get("columns"));
+        assertEquals(rows,subset.get("rows"));
         assertEquals(rows,queryRows(actor,"SELECT OBJ('"+area+"','"+find+"').* ORDER BY Area.Name"));
+        assertEquals(rows,streamAndPages(actor,"SELECT *.* GROUP BY * ORDER BY Area.Name"));
+        assertEquals("Find.Name,Area.Name,Area.N",queryCsv(actor,"SELECT *.*").getFirst());
+        String nId,nameId;
+        try(var tx=database.beginTx()) {
+            var core=new CoreRepository(tx,ZonedDateTime.now());
+            Node clazz=core.entity("Class",actor.namespace,areaId);
+            nId=CoreRepository.id(core.declaration(clazz,"N"));
+            nameId=CoreRepository.id(core.declaration(clazz,"Name"));
+        }
+        tracked(actor,actor.namespace,"deposit.set.class",List.of(selector(areaId),Map.of("order",1L)));
+        tracked(actor,actor.namespace,"deposit.set.classDescriptor",List.of(selector(nId),Map.of("order",1L)));
+        var tied=new ArrayList<>(nId.compareTo(nameId)<0?List.of(areaN,areaName):List.of(areaName,areaN));
+        tied.add(findId.compareTo(areaId)<0?0:2,findName);
+        assertEquals(tied,queryPage(actor,"SELECT *.*",Map.of(),Map.of()).get("columns"));
+        tracked(actor,actor.namespace,"deposit.set.class",List.of(selector(areaId),Map.of("order",0L)));
+        tracked(actor,actor.namespace,"deposit.set.classDescriptor",List.of(selector(nId),Map.of("order",0L)));
+        assertEquals(List.of(areaN,areaName,findName),queryPage(actor,"SELECT *.*",Map.of(),Map.of()).get("columns"));
+        assertEquals(rows,streamAndPages(actor,"SELECT *.* ORDER BY Area.Name"));
+        assertEquals("Area.N,Area.Name,Find.Name",queryCsv(actor,"SELECT *.*").getFirst());
         for(Object ids:List.of(area,List.of(area))) {
             var selected=(List<?>)queryPage(actor,"SELECT OBJ($ids) AS a, a.Name AS label",Map.of("ids",ids),Map.of()).get("rows");
             assertEquals(1,selected.size());
@@ -925,7 +952,9 @@ class OperationAttemptTest {
             assertEquals(ids,actual);
         }
         for(String query:List.of("SELECT DISTINCT Sample.Name WHERE Sample.Name = 'same'",
-                "SELECT Sample.Name, COUNT(Sample) AS total WHERE Sample.Name = 'same'")) {
+                "SELECT DISTINCT Sample.Name, COUNT(Sample) AS total WHERE Sample.Name = 'same' GROUP BY Sample",
+                "SELECT COUNT(Sample) AS total WHERE Sample.Rank = 99",
+                "SELECT COLLECT(DISTINCT Sample.Name) AS label")) {
             var grouped=rows.apply(query);
             assertEquals(1,grouped.size());
             assertTrue(ValueCodec.map(ValueCodec.map(grouped.getFirst()).get("targets")).values().stream().allMatch(Objects::isNull));
@@ -938,7 +967,7 @@ class OperationAttemptTest {
             if(ValueCodec.map(row.get("values")).get("Sample.Name")==null)
                 assertEquals(Boolean.TRUE.equals(ValueCodec.map(row.get("presence")).get("Sample.Name"))?explicit:missing,target.get("objectId"));
         }
-        var groups=rows.apply("SELECT Sample.Name AS label, COUNT(Sample) AS n GROUP BY label ORDER BY label");
+        var groups=streamAndPages(actor,"SELECT Sample.Name AS label, COUNT(Sample) AS n GROUP BY label ORDER BY label");
         assertEquals(3,groups.size());
         assertEquals(Map.of("label","same","n",2L),ValueCodec.map(groups.getFirst()).get("values"));
         assertNotEquals(ValueCodec.map(groups.get(1)).get("presence"),ValueCodec.map(groups.get(2)).get("presence"));
@@ -946,9 +975,20 @@ class OperationAttemptTest {
         assertEquals(3,representatives.size());
         var first=ValueCodec.map(representatives.getFirst());
         var chosen=ids.stream().map(Object::toString).min(String::compareTo).orElseThrow();
+        var implicit=rows.apply("SELECT Sample.Name, COUNT(Sample) AS total WHERE Sample.Name = 'same'");
+        assertEquals(1,implicit.size());
+        assertEquals(Json.map("Sample.Name",Map.of("objectId",chosen,"descriptor","Name"),"total",null),
+            ValueCodec.map(implicit.getFirst()).get("targets"));
+        for(var group:groups) {
+            Object id=ValueCodec.map(group.get("values")).get("label")!=null?chosen:
+                Boolean.TRUE.equals(ValueCodec.map(group.get("presence")).get("label"))?explicit:missing;
+            assertEquals(Json.map("label",Map.of("objectId",id,"descriptor","Name"),"n",null),group.get("targets"));
+        }
         assertEquals(chosen,ValueCodec.map(ValueCodec.map(first.get("values")).get("s")).get("id"));
         assertEquals(ranks.get(chosen),ValueCodec.map(first.get("values")).get("rank"));
-        assertTrue(ValueCodec.map(first.get("targets")).values().stream().allMatch(Objects::isNull));
+        assertEquals(Map.of("s",Json.map("objectId",chosen,"descriptor",null),"label",Map.of("objectId",chosen,"descriptor","Name"),
+            "rank",Map.of("objectId",chosen,"descriptor","Rank")),first.get("targets"));
+        assertEquals(representatives,rows.apply("SELECT DISTINCT Sample AS s, s.Name AS label, s.Rank AS rank GROUP BY s.Name ORDER BY label"));
         assertEquals(4,rows.apply("SELECT Sample AS s GROUP BY s, s.Name").size());
         String grouped="SELECT Sample.Name AS label, SUM(Sample.Rank) AS n WHERE Sample.Name IS NOT NULL GROUP BY Sample ORDER BY label";
         var identity=streamAndPages(actor,grouped);
@@ -957,17 +997,29 @@ class OperationAttemptTest {
             .collect(java.util.stream.Collectors.toSet()));
         for(var item:identity){
             assertEquals("same",ValueCodec.map(item.get("values")).get("label"));
-            assertTrue(ValueCodec.map(item.get("targets")).values().stream().allMatch(Objects::isNull));
+            var targets=ValueCodec.map(item.get("targets"));
+            var label=ValueCodec.map(targets.get("label"));
+            assertEquals("Name",label.get("descriptor"));
+            assertEquals(ranks.get(label.get("objectId")),ValueCodec.map(item.get("values")).get("n"));
+            assertNull(targets.get("n"));
         }
-        var export=tracked(actor,actor.namespace,"deposit.save.csv",List.of(Map.of("query",grouped),Map.of(),Map.of()));
-        var chunk=call(actor,actor.control,"deposit.resource.downloadChunk",List.of(export.get("resourceId"),0L,export.get("bytes")),null);
-        var csv=new String(Base64.getDecoder().decode((String)chunk.get("bytesBase64")),java.nio.charset.StandardCharsets.UTF_8);
-        var lines=csv.lines().toList();
+        var lines=queryCsv(actor,grouped);
         assertEquals("label,n",lines.getFirst());
         assertEquals(identity.stream().map(item->{
             var data=ValueCodec.map(item.get("values"));
             return data.get("label")+","+data.get("n");
         }).toList(),lines.subList(1,lines.size()));
+        tracked(actor,actor.namespace,"deposit.create.class",List.of("Find",Map.of()));
+        var unmatched=queryRows(actor,"SELECT Sample.Name, Find GROUP BY Sample.Name");
+        assertEquals(3,unmatched.size());
+        for(var row:unmatched)assertNull(ValueCodec.map(row.get("targets")).get("Find"));
+    }
+
+    private List<String> queryCsv(Actor actor,String query) {
+        var export=tracked(actor,actor.namespace,"deposit.save.csv",List.of(Map.of("query",query),Map.of(),Map.of()));
+        var chunk=call(actor,actor.control,"deposit.resource.downloadChunk",List.of(export.get("resourceId"),0L,export.get("bytes")),null);
+        var csv=new String(Base64.getDecoder().decode((String)chunk.get("bytesBase64")),java.nio.charset.StandardCharsets.UTF_8);
+        return csv.lines().toList();
     }
 
     @Test void implicitQueryPagesResumeInsideAnObjectsBindings() {

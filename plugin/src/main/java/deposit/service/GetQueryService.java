@@ -100,10 +100,9 @@ public final class GetQueryService extends BaseService {
     private Map<String,Integer> targetBindings() {
         var indices=new HashMap<String,Integer>();
         for(String binding:plan.bindings.keySet())indices.put(binding,indices.size());
-        if(plan.grouped()||plan.collect)indices.clear();
-        else if(plan.parsed.distinct()) {
+        if(plan.parsed.distinct()) {
             var objects=new HashSet<String>();
-            for(var p:plan.projections)if(p.field()==null)objects.add(p.binding());
+            for(var p:plan.projections)if(p.item().function()==null&&p.field()==null)objects.add(p.binding());
             indices.keySet().retainAll(objects);
         }
         return indices;
@@ -113,7 +112,7 @@ public final class GetQueryService extends BaseService {
         for(int i=0;i<plan.projections.size();i++) {
             checkLive();
             var p=plan.projections.get(i);
-            Integer index=row.cells().get(i).applicable()?bindings.get(p.binding()):null;
+            Integer index=p.item().function()==null&&row.cells().get(i).applicable()?bindings.get(p.binding()):null;
             String id=index==null?null:row.ids().get(index);
             targets.put(p.name(),id==null?null:Json.map("objectId",id,"descriptor",p.field()==null?null:p.field().name()));
         }
