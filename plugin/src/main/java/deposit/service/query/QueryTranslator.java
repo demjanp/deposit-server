@@ -15,7 +15,7 @@ public final class QueryTranslator {
         public final Map<String,Object> parameters=new LinkedHashMap<>();
         public final LinkedHashMap<String,Selection> bindings=new LinkedHashMap<>();
         public final List<Field> fields=new ArrayList<>();public final List<Projection> projections=new ArrayList<>();
-        public final Map<Predicate,Field> predicates=new IdentityHashMap<>();public final Map<Predicate,Object> values=new IdentityHashMap<>();
+        public Expressions expressions;
         public final Map<Relation,String> relations=new IdentityHashMap<>();public final List<Integer> order=new ArrayList<>();
         private Routes routes;
         private int rootRangePosition;
@@ -27,16 +27,16 @@ public final class QueryTranslator {
             return routes!=null&&!aggregate&&!collect&&!parsed.distinct()&&order.isEmpty();
         }
         public List<String> deferredGeometryColumns() {
-            if(aggregate||collect||parsed.distinct()||predicates.values().stream().anyMatch(f->f.type().equals("DGeometry")))
+            if(aggregate||collect||parsed.distinct()||expressions!=null&&expressions.fields().stream().anyMatch(f->f.type().equals("DGeometry")))
                 return List.of();
             return projections.stream().filter(p->p.type().equals("DGeometry")).map(Projection::name).toList();
         }
         public ExecutionPlan executionPlan(String resumeRoot) {
-            if(resumeRoot==null)return new ExecutionPlan(cypher,parameters,bindings,fields,routes);
+            if(resumeRoot==null)return new ExecutionPlan(cypher,parameters,bindings,fields,routes,expressions);
             var bound=new LinkedHashMap<>(parameters);
             bound.put("resumeRoot",resumeRoot);
             String resumed=cypher.substring(0,rootRangePosition)+" WITH o0 WHERE o0.id >= $resumeRoot"+cypher.substring(rootRangePosition);
-            return new ExecutionPlan(resumed,bound,bindings,fields,routes);
+            return new ExecutionPlan(resumed,bound,bindings,fields,routes,expressions);
         }
         QueryPlan(ParsedQuery p){parsed=p;}
     }
@@ -53,6 +53,8 @@ public final class QueryTranslator {
     private final Map<String,Object> input;
     private final Map<String,String> parameterTypes=new HashMap<>();
     private final Set<String> used=new HashSet<>();
+    private final Set<Field> inputs=new LinkedHashSet<>();
+    private final Map<String,Object> parameters=new LinkedHashMap<>();
     private int count;
 
     private QueryTranslator(ParsedQuery parsed,Function<String,ClassInfo> schema,Function<Set<String>,Map<String,ClassInfo>> schemas,
@@ -76,11 +78,7 @@ public final class QueryTranslator {
             if(key.name()!=null)return Map.of(key.name(),schema.apply(key.name()));
             if(key.ids()!=null) {
                 Object value=key.ids();
-                if(value instanceof Parameter p) {
-                    used.add(p.name());
-                    if(!input.containsKey(p.name()))throw invalid("Missing query parameter: "+p.name());
-                    value=input.get(p.name());
-                }
+                if(value instanceof Parameter p)value=parameter(p);
                 var selected=new LinkedHashSet<String>();
                 for(Object id:value instanceof List<?> list?list:Collections.singletonList(value)) {
                     check.run();
@@ -107,7 +105,7 @@ public final class QueryTranslator {
             var alternatives=resolve(source);
             // A standalone *.field ranges only over Classes declaring the selected field(s).
             if(source.name()==null) {
-                var refs=plan.parsed.select().stream().filter(s->key.equals(selected(s))).map(Select::ref).toList();
+                var refs=plan.parsed.select().stream().filter(s->s.ref()!=null&&key.equals(selected(s))).map(Select::ref).toList();
                 if(!refs.isEmpty()&&refs.stream().noneMatch(Ref::objectOnly)) {
                     var eligible=new LinkedHashMap<String,ClassInfo>();
                     alternatives.forEach((name,info)->{
@@ -131,8 +129,7 @@ public final class QueryTranslator {
         plan.fields.add(field);
         return field;
     }
-    private Field field(Ref original) {
-        Ref ref=original.objectOnly()?scalars.getOrDefault(original.selector().name(),original):original;
+    private Field field(Ref ref) {
         if(ref.field()==null)throw invalid("Expected Descriptor reference");
         Selector key=reference(ref.selector());
         String variable=binding(key);
@@ -140,7 +137,9 @@ public final class QueryTranslator {
             .filter(Objects::nonNull).distinct().toList();
         if(types.isEmpty())throw missing(ref.field());
         if(types.size()>1)throw typeError("Ambiguous Descriptor type");
-        return field(variable,ref.field(),types.getFirst());
+        Field field=field(variable,ref.field(),types.getFirst());
+        inputs.add(field);
+        return field;
     }
     private static RuntimeException missing(String name) {
         return ExceptionHandler.fail("NOT_FOUND","Descriptor declaration not found: "+name);
@@ -189,19 +188,44 @@ public final class QueryTranslator {
         for(Select s:plan.parsed.select())if(s.function()==null&&!s.ref().objectOnly()&&s.alias()!=null) {
             if(aliases.containsKey(new Selector(s.alias()))||scalars.putIfAbsent(s.alias(),s.ref())!=null)throw invalid("Alias collision");
         }
-        Select anchor=plan.parsed.select().stream().filter(s->s.function()==null).findFirst().orElse(plan.parsed.select().getFirst());
-        binding(selected(anchor));
+        Select anchor=plan.parsed.select().stream().filter(s->s.function()==null).findFirst().orElse(null);
+        if(anchor!=null)binding(selected(anchor));
         var names=new HashSet<String>();
-        for(Select s:plan.parsed.select())expand(s,names);
+        var returns=new ArrayList<String>();
+        returns.add("row.i AS i");
+        for(Select s:plan.parsed.select()){
+            if(s.function()!=null){
+                String argument=render(s.argument());
+                returns.add(argument+" AS a"+plan.projections.size());
+                if(s.ref()==null){
+                    if(!names.add(s.alias()))throw invalid("Duplicate output name: "+s.alias());
+                    if(s.function().equals("COLLECT")){
+                        if(plan.parsed.select().size()!=1||plan.parsed.distinct())throw invalid("COLLECT must be standalone");
+                        plan.collect=true;
+                    }else plan.aggregate=true;
+                    String type=s.function().equals("COUNT")?"Integer":"Float";
+                    plan.projections.add(new Projection(s,null,null,null,s.alias(),type));
+                    continue;
+                }
+            }
+            expand(s,names);
+        }
         plan.columns=plan.projections.stream().map(p->Json.map("name",p.name,"type",p.type)).toList();
-        resolvePredicates(plan.parsed.where());
+        Expr where=plan.parsed.where();
+        if(where!=null||returns.size()>1){
+            String filter=where==null?"":" WITH row WHERE "+render(where);
+            parameters.put("namespaceId",namespace);
+            plan.expressions=new Expressions("CYPHER 25 UNWIND $rows AS row"+filter+" RETURN "+String.join(",",returns),
+                parameters,inputs);
+        }
+        if(plan.bindings.isEmpty())throw invalid("Expected an Object binding");
         for(Order order:plan.parsed.order()) {
             int found=-1;
             Ref ref=order.ref();
             String name=ref.selector().name()+(ref.field()==null?"":"."+ref.field());
             for(int i=0;i<plan.projections.size();i++) {
                 Projection p=plan.projections.get(i);
-                if(ref.selector().name()!=null&&name.equals(p.name)||ref.equals(p.item.ref())&&p.item.function()==null) {
+                if(ref.selector().name()!=null&&name.equals(p.name)||p.item.function()==null&&ref.equals(p.item.ref())) {
                     if(found!=-1)throw invalid("Ambiguous ORDER BY");
                     found=i;
                 }
@@ -210,9 +234,7 @@ public final class QueryTranslator {
             if(!comparable(plan.projections.get(found).type))throw typeError("Column is not orderable");
             plan.order.add(found);
         }
-        var relations=new ArrayList<Relation>();
-        gather(plan.parsed.where(),relations);
-        if(!relations.isEmpty())validateConnectivity(plan.parsed.where(),plan.bindings.keySet());
+        if(!plan.relations.isEmpty()||explicitSet(where))validateConnectivity(where,plan.bindings.keySet());
         else if(plan.bindings.size()>1)plan.routes=routes(maxHops);
 
         var sql=new StringBuilder("CYPHER 25");
@@ -224,12 +246,8 @@ public final class QueryTranslator {
             if(objectVariables.contains(field.binding()))appendDescriptor(sql,field.binding(),field,value);
         });
         plan.rootRangePosition=sql.length();
-        var returns=new ArrayList<>(objectVariables);
-        for(Relation r:relations) {
-            String key="r"+plan.relations.size();
-            plan.relations.put(r,key);
-            returns.add(relation(r)+" AS "+key);
-        }
+        returns=new ArrayList<>(objectVariables);
+        for(var entry:plan.relations.entrySet())returns.add(relation(entry.getKey())+" AS "+entry.getValue());
         if(!used.equals(input.keySet()))throw invalid("Unreferenced query parameter");
         sql.append(" RETURN ").append(String.join(",",returns)).append(" ORDER BY ")
             .append(String.join(",",objectVariables.stream().map(v->v+".id").toList()));
@@ -248,9 +266,12 @@ public final class QueryTranslator {
         if(expr instanceof Logic logic&&logic.op().equals("AND")) {
             collectRequiredEqualities(logic.left(),filters);
             collectRequiredEqualities(logic.right(),filters);
-        } else if(expr instanceof Predicate predicate&&predicate.op().equals("=")) {
-            Field field=plan.predicates.get(predicate);
-            if(field.type().equals("String")&&plan.values.get(predicate) instanceof String value)filters.putIfAbsent(field,value);
+        }else if(expr instanceof Parts parts&&parts.items().size()==3&&parts.items().getFirst() instanceof Ref ref
+                &&parts.items().get(1).equals(new Syntax("="))){
+            Field field=descriptor(ref);
+            Expr operand=parts.items().getLast();
+            Object value=operand instanceof Literal l?l.value():operand instanceof Parameter p?parameter(p):null;
+            if(field!=null&&field.type().equals("String")&&value instanceof String)filters.putIfAbsent(field,value);
         }
     }
     private void appendDescriptor(StringBuilder sql,String owner,Field field,Object value) {
@@ -303,9 +324,108 @@ public final class QueryTranslator {
         }
         return new Routes(byRoot,maxHops);
     }
-    private void resolvePredicates(Expr expr){check.run();if(expr instanceof Logic l){resolvePredicates(l.left());if(l.right()!=null)resolvePredicates(l.right());}else if(expr instanceof Predicate p){Field f=field(p.ref());plan.predicates.put(p,f);if(!p.op().startsWith("IS")){if(Set.of("<",">","<=",">=").contains(p.op())&&!comparable(f.type()))throw typeError("Descriptor supports equality only");Object value=normalize(p.value(),f.type(),p.op().equals("IN"));plan.values.put(p,value);}}}
-    private Object normalize(Object value,String type,boolean list){if(value instanceof Parameter p){used.add(p.name());if(!input.containsKey(p.name()))throw invalid("Missing query parameter: "+p.name());String usage=type+(list?"[]":"");if(parameterTypes.putIfAbsent(p.name(),usage)!=null&&!parameterTypes.get(p.name()).equals(usage))throw typeError("Parameter used with incompatible types");value=input.get(p.name());}
-        if(list){if(value==null)return null;if(!(value instanceof List<?> values))throw typeError("IN requires a list");var result=new ArrayList<Object>();for(Object item:values)result.add(normalize(item,type,false));return result;}return ValueCodec.normalize(type,value);}
+    private Object parameter(Parameter p) {
+        used.add(p.name());
+        if(!input.containsKey(p.name()))throw invalid("Missing query parameter: "+p.name());
+        return input.get(p.name());
+    }
+    private Object nativeParameter(Object value) {
+        check.run();
+        if(value==null||value instanceof String||value instanceof Boolean||value instanceof Number||
+            value instanceof java.time.temporal.Temporal||value instanceof java.time.temporal.TemporalAmount||
+            value instanceof org.neo4j.graphdb.spatial.Point)return value;
+        if(value instanceof List<?> list)return list.stream().map(this::nativeParameter).toList();
+        if(value instanceof Map<?,?>){
+            var result=new LinkedHashMap<String,Object>();
+            ValueCodec.map(value).forEach((key,item)->result.put(key,nativeParameter(item)));
+            return result;
+        }
+        throw invalid("Expected a native value parameter");
+    }
+    private Object typed(Object value,String type) {
+        if(value==null)return null;
+        if(value instanceof String&&Set.of("Date","Time","DateTime","LocalTime","LocalDateTime").contains(type)
+            ||value instanceof Map<?,?> map&&(Set.of("Point","Duration","DGeometry","DResource").contains(type)
+                ||type.equals("List")&&map.containsKey("itemType")
+                ||type.equals("DDict")&&map.values().stream().allMatch(v->v instanceof Map<?,?> m&&m.containsKey("type")&&m.containsKey("value"))))
+            return ValueCodec.nativeValue(type,ValueCodec.normalize(type,value));
+        return nativeParameter(value);
+    }
+    private String data(Object value) {
+        String key="v"+count++;
+        parameters.put(key,value);
+        return "$"+key;
+    }
+    private Field descriptor(Ref ref) {
+        Ref alias=scalars.get(ref.selector().name());
+        if(ref.objectOnly())return alias==null?null:field(alias);
+        return alias==null||ref.selector().equals(alias.selector())?field(ref):null;
+    }
+    private String render(Expr expr) {
+        check.run();
+        if(expr instanceof Syntax s)return s.text();
+        if(expr instanceof Literal l)return data(l.value());
+        if(expr instanceof Parameter p)return data(nativeParameter(parameter(p)));
+        if(expr instanceof Property property)return "."+quotedKey(property.key());
+        if(expr instanceof Ref ref){
+            Field field=descriptor(ref);
+            if(field==null&&ref.field()!=null)
+                return "row."+field(scalars.get(ref.selector().name())).variable()+"."+quotedKey(ref.field());
+            return "row."+(field==null?binding(reference(ref.selector())):field.variable());
+        }
+        if(expr instanceof Missing missing){
+            Field field=descriptor(missing.ref());
+            if(field==null)throw invalid("IS MISSING requires a Descriptor");
+            return "(row."+field.variable()+"Present = "+missing.negated()+")";
+        }
+        if(expr instanceof Logic logic){
+            if(logic.op().equals("NOT"))return "(NOT "+render(logic.left())+")";
+            return "("+render(logic.left())+" "+logic.op()+" "+render(logic.right())+")";
+        }
+        if(expr instanceof Relation relation){
+            String key="r"+plan.relations.size();
+            plan.relations.put(relation,key);
+            return "row."+key;
+        }
+        if(expr instanceof Related related)return related(related);
+        List<Expr> items=((Parts)expr).items();
+        if(items.size()==3&&items.get(1) instanceof Syntax op&&Set.of("=","<>","<",">","<=",">=","IN").contains(op.text())){
+            int index=items.getFirst() instanceof Ref?0:2;
+            if(items.get(index) instanceof Ref ref&&items.get(2-index) instanceof Parameter p&&
+                (index==0||!op.text().equals("IN"))){
+                Field field=descriptor(ref);
+                if(field!=null){
+                    boolean list=op.text().equals("IN");
+                    String type=field.type(),usage=type+(list?"[]":"");
+                    String previous=parameterTypes.putIfAbsent(p.name(),usage);
+                    if(previous!=null&&!previous.equals(usage))throw typeError("Parameter used with incompatible types");
+                    Object value=parameter(p);
+                    String bound=data(list&&value instanceof List<?> values?
+                        values.stream().map(v->typed(v,type)).toList():typed(value,type));
+                    return index==0?render(ref)+" "+op.text()+" "+bound:bound+" "+op.text()+" "+render(ref);
+                }
+            }
+        }
+        return items.stream().map(this::render).collect(java.util.stream.Collectors.joining(" "));
+    }
+    private String related(Related related) {
+        String left=render(related.left()),right=render(related.right());
+        String label=data(related.label());
+        // List addition lifts a UUID to a singleton and leaves a list intact. Evaluate each side once.
+        return "all(pair IN [[coalesce([] + ("+left+"), []), coalesce([] + ("+right+"), [])]] WHERE "+
+            "size(pair[0]) > 0 AND size(pair[1]) > 0 AND "+
+            coverage(0,label)+" AND "+coverage(1,label)+")";
+    }
+    private String coverage(int side,String label) {
+        String a=side==0?"a":"b",b=side==0?"b":"a";
+        return "all(member IN pair["+side+"] WHERE EXISTS { "+
+            "MATCH (ns:Namespace {id:$namespaceId})-[:CONTAINS]->(a:Object:DepositLive {namespaceId:$namespaceId})"+
+            "-[:RELATED_TO {namespaceId:$namespaceId,label:"+label+"}]->(b:Object:DepositLive {namespaceId:$namespaceId})"+
+            "<-[:CONTAINS]-(ns) "+
+            "MATCH (a)-[:MEMBER_OF {namespaceId:$namespaceId}]->(:Class:DepositLive {namespaceId:$namespaceId})<-[:CONTAINS]-(ns) "+
+            "MATCH (b)-[:MEMBER_OF {namespaceId:$namespaceId}]->(:Class:DepositLive {namespaceId:$namespaceId})<-[:CONTAINS]-(ns) "+
+            "WHERE "+a+".id = member AND "+b+".id IN pair["+(1-side)+"] })";
+    }
     private String outer(Selector ref){return variables.get(reference(ref));}
     private String endpoint(Selector ref,Map<Selector,String> locals) {
         String variable=outer(ref);
@@ -327,9 +447,17 @@ public final class QueryTranslator {
         if(r.label()!=null)s.append(" AND e.label=").append(param(r.label()));
         return s.append(") }").toString();
     }
-    private static void gather(Expr e,List<Relation> result){if(e instanceof Relation r)result.add(r);if(e instanceof Logic l){gather(l.left(),result);gather(l.right(),result);}}
+    private String object(Expr e){
+        if(e instanceof Parts p&&p.items().size()==3&&p.items().getFirst().equals(new Syntax("["))
+                &&p.items().getLast().equals(new Syntax("]")))e=p.items().get(1);
+        return e instanceof Ref r&&r.objectOnly()&&!scalars.containsKey(r.selector().name())?outer(r.selector()):null;
+    }
+    private boolean explicitSet(Expr e){
+        if(e instanceof Logic l)return explicitSet(l.left())||explicitSet(l.right());
+        return e instanceof Related r&&object(r.left())!=null&&object(r.right())!=null;
+    }
     private List<Set<String>> alternatives(Expr e){return alternatives(e,false);}
-    private List<Set<String>> alternatives(Expr e,boolean negated){check.run();if(e instanceof Relation r){String a=outer(r.left()),b=outer(r.right());return List.of(a==null||b==null?Set.of():Set.of(a+"\u0000"+b));}if(e instanceof Logic l){if(l.op().equals("NOT"))return alternatives(l.left(),!negated);var a=alternatives(l.left(),negated);var b=alternatives(l.right(),negated);var result=new ArrayList<Set<String>>();if(l.op().equals(negated?"AND":"OR")){result.addAll(a);result.addAll(b);if(result.size()>4096)throw ExceptionHandler.fail("LIMIT_EXCEEDED","Query Boolean planning complexity exceeded");}else for(var x:a)for(var y:b){check.run();var set=new HashSet<>(x);set.addAll(y);result.add(set);if(result.size()>4096)throw ExceptionHandler.fail("LIMIT_EXCEEDED","Query Boolean planning complexity exceeded");}return result;}return List.of(Set.of());}
+    private List<Set<String>> alternatives(Expr e,boolean negated){check.run();if(e instanceof Related r){String a=object(r.left()),b=object(r.right());return List.of(a==null||b==null?Set.of():Set.of(a+"\u0000"+b));}if(e instanceof Relation r){String a=outer(r.left()),b=outer(r.right());return List.of(a==null||b==null?Set.of():Set.of(a+"\u0000"+b));}if(e instanceof Logic l){if(l.op().equals("NOT"))return alternatives(l.left(),!negated);var a=alternatives(l.left(),negated);var b=alternatives(l.right(),negated);var result=new ArrayList<Set<String>>();if(l.op().equals("XOR")||l.op().equals(negated?"AND":"OR")){result.addAll(a);result.addAll(b);if(result.size()>4096)throw ExceptionHandler.fail("LIMIT_EXCEEDED","Query Boolean planning complexity exceeded");}else for(var x:a)for(var y:b){check.run();var set=new HashSet<>(x);set.addAll(y);result.add(set);if(result.size()>4096)throw ExceptionHandler.fail("LIMIT_EXCEEDED","Query Boolean planning complexity exceeded");}return result;}return List.of(Set.of());}
     private void validateConnectivity(Expr e,Set<String> bindings){for(var edges:alternatives(e)){var reached=new HashSet<String>();reached.add(bindings.iterator().next());boolean changed;do{changed=false;for(String edge:edges){String[] pair=edge.split("\u0000",-1);if(reached.contains(pair[0])||reached.contains(pair[1])){changed|=reached.add(pair[0]);changed|=reached.add(pair[1]);}}}while(changed);if(!reached.containsAll(bindings))throw invalid("Disconnected outer bindings in Boolean alternative");}}
     public static boolean comparable(String type){return !Set.of("List","DDict","Point","DGeometry","DResource").contains(type);}
     public static RuntimeException typeError(String message){return ExceptionHandler.fail("TYPE_CONFLICT",message);}

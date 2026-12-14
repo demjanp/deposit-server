@@ -72,13 +72,73 @@ public final class GetQueryRepository {
                 return true;
             }
         };
-        return StreamSupport.stream(iterator,false).onClose(result::close).flatMap(raw->{
+        Stream<Binding> bindings=StreamSupport.stream(iterator,false).onClose(result::close).flatMap(raw->{
             if(plan.routes()!=null)return traversal.expand(plan,(Node)raw.get("o0"))
                 .map(objects->binding(objects,raw,check,deferGeometry));
             var objects=new LinkedHashMap<String,Node>();
             for(String name:plan.bindings().keySet())objects.put(name,(Node)raw.get(name));
             return Stream.of(binding(objects,raw,check,deferGeometry));
         });
+        if(plan.expressions()==null)return bindings;
+        var source=bindings.iterator();
+        var batches=new Spliterators.AbstractSpliterator<Binding>(Long.MAX_VALUE,Spliterator.ORDERED) {
+            private Iterator<Binding> matches=Collections.emptyIterator();
+            private boolean started;
+            @Override public boolean tryAdvance(java.util.function.Consumer<? super Binding> action) {
+                try {
+                    while(!matches.hasNext()){
+                        check.run();
+                        if(started&&!source.hasNext())return false;
+                        // Compile even on an empty graph. A bad expression must not look like zero matches.
+                        started=true;
+                        var batch=new ArrayList<Binding>();
+                        while(batch.size()<200&&source.hasNext())batch.add(source.next());
+                        matches=evaluate(plan.expressions(),batch,check).iterator();
+                    }
+                    action.accept(matches.next());
+                    return true;
+                }catch(RuntimeException failure){
+                    bindings.close();
+                    throw failure;
+                }
+            }
+        };
+        return StreamSupport.stream(batches,false).onClose(bindings::close);
+    }
+    private List<Binding> evaluate(Expressions expressions,List<Binding> batch,Runnable check){
+        var rows=new ArrayList<Map<String,Object>>();
+        for(Binding binding:batch){
+            check.run();
+            var row=new HashMap<String,Object>();
+            row.put("i",(long)rows.size());
+            binding.objects().forEach((key,node)->row.put(key,node==null?null:CoreRepository.id(node)));
+            binding.raw().forEach((key,value)->{if(value instanceof Boolean)row.put(key,value);});
+            for(Field field:expressions.fields()){
+                Cell cell=binding.cell(field);
+                row.put(field.variable(),ValueCodec.nativeValue(field.type(),cell.value()));
+                row.put(field.variable()+"Present",cell.present());
+            }
+            rows.add(row);
+        }
+        var parameters=new HashMap<>(expressions.parameters());
+        parameters.put("rows",rows);
+        var matches=new Binding[batch.size()];
+        try(var result=tx.execute(expressions.cypher(),parameters)){
+            while(result.hasNext()){
+                check.run();
+                var values=result.next();
+                int index=((Number)values.get("i")).intValue();
+                Binding b=batch.get(index);
+                matches[index]=new Binding(b.objects(),b.classes(),b.field(),values,b.ids());
+            }
+        }catch(QueryExecutionException failure){
+            String status=failure.getStatusCode();
+            if(status.endsWith("ArithmeticError"))throw ExceptionHandler.fail("LIMIT_EXCEEDED","Expression arithmetic error");
+            if(status.endsWith("TypeError")||failure.getMessage().contains("Type mismatch"))
+                throw ExceptionHandler.fail("TYPE_CONFLICT","Incompatible expression types");
+            throw ExceptionHandler.fail("VALIDATION_FAILED","Invalid Cypher expression");
+        }
+        return Arrays.stream(matches).filter(Objects::nonNull).toList();
     }
     private final class ImplicitTraversal {
         private final Runnable check;
@@ -259,7 +319,14 @@ public final class GetQueryRepository {
         return new Binding(objects,classes,field->fields.computeIfAbsent(field,f->{
             check.run();
             Node descriptor=descriptor(objects.get(f.binding()),f.name());
+            if(descriptor!=null&&f.type().equals("DGeometry")){
+                Node geometry=core.descriptorGeometry(descriptor);
+                if(geometry!=null&&!liveInScope(geometry,Label.label("DGeometry")))descriptor=null;
+            }
             Object value=descriptor==null?null:core.descriptorValue(descriptor,f.type());
+            if(value!=null&&f.type().equals("DResource")&&
+                    new ResourceRepository(tx,core).resource(namespace,(String)ValueCodec.map(value).get("resourceId"))==null)
+                return new Cell(f.type(),null,false);
             if(!deferGeometry||!f.type().equals("DGeometry"))value=ValueCodec.normalize(f.type(),value);
             return new Cell(f.type(),value,descriptor!=null);
         }),raw,ids);

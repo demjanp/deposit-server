@@ -74,6 +74,24 @@ public final class ValueCodec {
         } catch(ExceptionHandler.DepositException e) {throw e;}
         catch(RuntimeException e) {throw ExceptionHandler.fail("TYPE_CONFLICT","Value does not match "+type);}
     }
+    /** Logical Cypher value from a normalized portable cell, including nested typed entries. */
+    public static Object nativeValue(String type,Object value) {
+        if(value==null)return null;
+        if(type.equals("List")) {
+            var list=map(value);
+            String element=(String)list.get("itemType");
+            return ((List<?>)list.get("items")).stream().map(item->nativeValue(element,item)).toList();
+        }
+        if(type.equals("DDict")) {
+            var result=new LinkedHashMap<String,Object>();
+            map(value).forEach((key,entry)->{
+                var item=map(entry);
+                result.put(key,nativeValue((String)item.get("type"),item.get("value")));
+            });
+            return result;
+        }
+        return storage(type,value);
+    }
     public static Object storage(String type,Object normalized) {
         if(normalized==null) return null;
         return switch(type) {

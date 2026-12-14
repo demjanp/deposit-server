@@ -447,6 +447,85 @@ class OperationAttemptTest {
         tracked(actor,actor.namespace,"deposit.create.relationship",List.of(from,to,"link",Map.of()));
     }
 
+    @Test void nativeQueryExpressionsUseScopedValues() {
+        Actor actor=actor();
+        var declarations=new ArrayList<Map<String,String>>();
+        Map.of("Name","String","Mass","Float","Width","Integer","Weight","String","Items","List","Bag","DDict",
+            "Taken","DateTime","Place","Point","Shape","DGeometry","File","DResource")
+            .forEach((key,type)->declarations.add(Map.of("name",key,"type",type)));
+        tracked(actor,actor.namespace,"deposit.create.class",List.of("Find",Map.of("descriptors",declarations)));
+        assertCypherError("VALIDATION_FAILED",()->queryRows(actor,"SELECT Find WHERE sqrt(1,2)=0"));
+        String upload=beginResource(actor);
+        writeResource(actor,upload);
+        Object resource=tracked(actor,actor.namespace,"deposit.resource.finishUpload",List.of(upload)).get("resourceId");
+        var data=Json.map("Name","Bone","Mass",10.0,"Width",3L,"Weight","5.5",
+            "Items",Json.map("itemType","Integer","items",List.of(1L,4L)),
+            "Bag",Json.map("date",Json.map("type","Date","value","2026-03-01")),
+            "Taken","2026-05-04T13:14:15Z","Place",Json.map("srid",4326L,"coordinates",List.of(1.0,2.0)),
+            "Shape",Json.map("wkt","POINT (1 2)","axisOrder","xy","dimensions",2L),
+            "File",Map.of("resourceId",resource));
+        Object id=tracked(actor,actor.namespace,"deposit.create.object",List.of("Find",Map.of("descriptors",data))).get("id");
+        tracked(actor,actor.namespace,"deposit.create.object",List.of("Find",Map.of("descriptors",Map.of("Mass",20.0))));
+        tracked(actor,actor.namespace,"deposit.create.object",List.of("Find",Map.of("descriptors",Json.map("Mass",null))));
+        String query="""
+            SELECT Find.Name AS "A ""label""\" WHERE `A "label"` = 'Bone' AND toLower(Find.Name) = 'bone'
+              AND Find.Mass + Find.Width * 2 = 16 AND sqrt(Find.Width ^ 2) = 3
+              AND CASE WHEN Find.Weight IS :: STRING THEN toFloat(Find.Weight) ELSE 0 END > 5
+              AND any(Find IN Find.Items WHERE Find > 2) AND [x IN Find.Items WHERE x > 1 AND x IS :: INTEGER | x*2][0] = 8
+              AND Find.Bag.date.year = 2026 AND Find.Taken.month = 5 AND Find.Place.longitude = 1
+              AND Find.Shape.dimensions = 2 AND Find.Shape.wkt STARTS WITH 'POINT'
+              AND Find.File.resourceId = $resource AND Find = $id AND Find IN $ids AND Find IS NOT NULL
+              AND {Find: 'Find.Weight'}.Find = 'Find.Weight' ORDER BY "A ""label""\" DESC
+            """;
+        var rows=(List<?>)queryPage(actor,query,Map.of("resource",resource,"id",id,"ids",List.of(id)),Map.of()).get("rows");
+        assertEquals(1,rows.size());
+        assertEquals(Map.of("A \"label\"","Bone"),ValueCodec.map(rows.getFirst()).get("values"));
+        assertEquals(1,queryRows(actor,"SELECT Find.Name AS Find WHERE Find.Name = 'Bone' AND Find = 'Bone'").size());
+        assertEquals(1,queryRows(actor,"SELECT *.Name WHERE *.Name = 'Bone' AND 'it\\'s' = 'it''s'").size());
+        assertEquals(1,((List<?>)queryPage(actor,"SELECT Find WHERE Find.Taken=$date AND Find.Items=$items",
+            Map.of("date",data.get("Taken"),"items",data.get("Items")),Map.of()).get("rows")).size());
+        assertEquals(2,queryRows(actor,"SELECT Find.Mass WHERE Find.Mass=10 OR Find.Mass=20").size());
+        assertEquals(1,queryRows(actor,"SELECT Find.Mass WHERE NOT Find.Mass=10").size());
+        assertEquals(1,queryRows(actor,"SELECT Find.Mass WHERE Find.Mass IN [10,NULL]").size());
+        assertEquals(1,queryRows(actor,"SELECT Find.Mass WHERE Find.Mass IS NULL AND Find.Mass IS NOT MISSING").size());
+        assertEquals(2,queryRows(actor,"SELECT Find.Name WHERE Find.Name IS MISSING").size());
+        var total=queryRows(actor,"SELECT SUM(toFloat(Find.Weight) * Find.Width) AS total WHERE Find IS NOT NULL");
+        assertEquals(Map.of("total",16.5),total.getFirst().get("values"));
+        assertEquals(List.of(),queryPage(actor,"SELECT Find WHERE Find.Name=$value",
+            Map.of("value","x') MATCH (n) DETACH DELETE n //"),Map.of()).get("rows"));
+        for(String escape:List.of("true RETURN row","EXISTS { MATCH (n) }","(a)-->(b)",
+                "true) WITH 1 AS x MATCH (n) RETURN n","apoc.version()","graph.byName('neo4j')","labels(Find)"))
+            assertCypherError("VALIDATION_FAILED",()->queryRows(actor,"SELECT Find WHERE "+escape));
+    }
+
+    @Test void nativeQueryRelationshipsRequireBothSets() {
+        Actor actor=actor();
+        for(String name:List.of("Area","Find"))tracked(actor,actor.namespace,"deposit.create.class",
+            List.of(name,Map.of("descriptors",List.of(Map.of("name","Name","type","String")))));
+        Object a=queryObject(actor,"Area","a"),b=queryObject(actor,"Area","b"),c=queryObject(actor,"Area","c");
+        Object x=queryObject(actor,"Find","a"),y=queryObject(actor,"Find","b");
+        connect(actor,a,x);
+        connect(actor,b,y);
+        String query="SELECT Area.Name WHERE RELATED(OBJ($left), $right, 'link') AND Area.Name='a'";
+        var left=List.of(a,b);
+        var right=List.of(x,y);
+        assertEquals(1,((List<?>)queryPage(actor,query,Map.of("left",left,"right",right),Map.of()).get("rows")).size());
+        Actor other=actor();
+        tracked(other,other.namespace,"deposit.create.class",List.of("Other",Map.of()));
+        queryObject(other,"Other",null);
+        assertEquals(List.of(),queryPage(other,"SELECT Other WHERE RELATED($left,$right,'link')",
+            Map.of("left",left,"right",right),Map.of()).get("rows"));
+        for(var pair:List.of(List.of(left,List.of(x)),List.of(List.of(a),right),List.of(List.of(),right),
+                List.of(left,List.of()),List.of(right,left),List.of(List.of(a,b,c),right),
+                List.of(left,List.of(x,y,UUID.randomUUID().toString()))))
+            assertEquals(List.of(),queryPage(actor,query,Map.of("left",pair.getFirst(),"right",pair.getLast()),Map.of()).get("rows"));
+        assertEquals(2,queryRows(actor,"SELECT Area, Find WHERE RELATED(Area, Find, 'link') AND Area <> Find").size());
+        assertEquals(2,queryRows(actor,"SELECT Area.Name WHERE Area-link*1..2->Find AND NOT Area<-link-Find").size());
+        assertEquals(2,queryRows(actor,"SELECT Area.Name, Find.Name WHERE Area-link->Find AND Area.Name = Find.Name").size());
+        assertEquals(1,queryRows(actor,"SELECT Area.Name WHERE Find IS NULL AND Find.Name IS MISSING").size());
+        assertCypherError("VALIDATION_FAILED",()->queryRows(actor,"SELECT Area, Find WHERE RELATED(Area,Find,'link') OR true"));
+    }
+
     @Test void correlatedQueryBranchesRetainTheirFeature() {
         Actor actor=actor();
         for(String name:List.of("Area","Feature","Find","Sample"))tracked(actor,actor.namespace,"deposit.create.class",
