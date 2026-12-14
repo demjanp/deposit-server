@@ -524,7 +524,19 @@ class OperationAttemptTest {
         assertEquals(2,queryRows(actor,"SELECT Area.Name WHERE Area-link*1..2->Find AND NOT Area<-link-Find").size());
         assertEquals(2,queryRows(actor,"SELECT Area.Name, Find.Name WHERE Area-link->Find AND Area.Name = Find.Name").size());
         assertEquals(1,queryRows(actor,"SELECT Area.Name WHERE Find IS NULL AND Find.Name IS MISSING").size());
-        assertCypherError("VALIDATION_FAILED",()->queryRows(actor,"SELECT Area, Find WHERE RELATED(Area,Find,'link') OR true"));
+        queryObject(actor,"Find","isolated");
+        String pairs="SELECT Area.Name, Find.Name WHERE ";
+        var alternatives=queryRows(actor,pairs+"RELATED(Area,Find,'link') OR true ORDER BY Area.Name");
+        assertEquals(Arrays.asList("a","b",null),alternatives.stream()
+            .map(row->ValueCodec.map(row.get("values")).get("Find.Name")).toList());
+        assertEquals(alternatives,queryRows(actor,pairs+"Area-link->Find OR Area.Name='c' ORDER BY Area.Name"));
+        for(String predicate:List.of("NOT Area-link->Find OR Area.Name='c'",
+                "NOT (Area-link->Find XOR Area.Name='missing')")) {
+            var unmatched=queryRows(actor,pairs+predicate);
+            assertEquals(1,unmatched.size());
+            assertEquals(Json.map("Area.Name","c","Find.Name",null),unmatched.getFirst().get("values"));
+        }
+        assertTrue(queryRows(actor,pairs+"Area-link->Find XOR null").isEmpty());
 
         Object d=queryObject(actor,"Area","d");
         connect(actor,a,b);
@@ -568,11 +580,13 @@ class OperationAttemptTest {
         queryObject(actor,"Area","empty");
         var features=new ArrayList<Object>();
         var finds=new ArrayList<Object>();
+        var samples=new ArrayList<Object>();
         for(int i=1;i<=3;i++) {
             Object feature=queryObject(actor,"Feature","f"+i);
             features.add(feature);
             connect(actor,area,feature);
-            connect(actor,feature,queryObject(actor,"Sample","s"+i));
+            samples.add(queryObject(actor,"Sample","s"+i));
+            connect(actor,feature,samples.getLast());
             if(i<3) {
                 Object find=queryObject(actor,"Find","same");
                 finds.add(find);
@@ -602,6 +616,32 @@ class OperationAttemptTest {
         assertEquals(features.get(1),ValueCodec.map(targets.get("b")).get("objectId"));
         String cycle="SELECT Area AS a, Area AS b WHERE a.Name='linked'";
         assertNull(ValueCodec.map(queryRows(actor,cycle).getFirst().get("targets")).get("b"));
+        for(int i:List.of(0,2))tracked(actor,actor.namespace,"deposit.create.relationship",
+            List.of(area,features.get(i),"contains",Map.of()));
+        String mixed="SELECT Area.Name, Feature.Name, Find.Name, Sample.Name WHERE ";
+        String contains="Area-contains->Feature";
+        var joined=streamAndPages(actor,mixed+contains+" OR RELATED(Area,Feature,'contains')");
+        assertEquals(2,joined.size());
+        for(var row:joined) {
+            var values=ValueCodec.map(row.get("values"));
+            int i=values.get("Feature.Name").equals("f1")?1:3;
+            assertEquals(Json.map("Area.Name","linked","Feature.Name","f"+i,"Find.Name",i==1?"same":null,
+                "Sample.Name","s"+i),values);
+        }
+        assertEquals(Map.of("features",2L,"finds",1L),queryRows(actor,
+            "SELECT COUNT(Feature) AS features, COUNT(Find) AS finds WHERE "+contains+
+            " OR RELATED(Area,Feature,'contains')").getFirst().get("values"));
+        assertEquals(1,queryRows(actor,"SELECT Area.Name, Find.Name WHERE Area.Name='linked' AND Find IS NULL").size());
+        var aliases=queryRows(actor,"SELECT Area.Name, Feature AS a, Feature AS b, Sample.Name "+
+            "WHERE Area-contains->a AND b.Name='f2' ORDER BY Sample.Name");
+        assertEquals(List.of("s1","s3"),aliases.stream()
+            .map(row->ValueCodec.map(row.get("values")).get("Sample.Name")).toList());
+        var hidden=queryRows(actor,"SELECT Area.Name, Find.Name, Sample.Name WHERE Area-link*2..2->Find ORDER BY Sample.Name");
+        assertEquals(2,hidden.size());
+        for(int i=0;i<2;i++) {
+            assertEquals("s"+(i+1),ValueCodec.map(hidden.get(i).get("values")).get("Sample.Name"));
+            assertEquals(finds.get(i),ValueCodec.map(ValueCodec.map(hidden.get(i).get("targets")).get("Find.Name")).get("objectId"));
+        }
         connect(actor,features.getLast(),finds.getFirst());
         var cycleTargets=ValueCodec.map(queryRows(actor,cycle).getFirst().get("targets"));
         assertEquals(area,ValueCodec.map(cycleTargets.get("b")).get("objectId"));
@@ -610,6 +650,27 @@ class OperationAttemptTest {
             "SELECT Area.Name, COUNT(Find) AS n WHERE Area.Name='linked' GROUP BY Area").getFirst().get("values"));
         assertEquals(1,queryRows(actor,"SELECT Area.Name WHERE Area-link->OBJ('"+features.getFirst()+"')").size());
         assertTrue(queryRows(actor,"SELECT Area.Name WHERE OBJ('"+features.getFirst()+"')-link->Area").isEmpty());
+
+        Object shortcut=queryObject(actor,"Find","shortcut");
+        tracked(actor,actor.namespace,"deposit.create.relationship",List.of(area,shortcut,"other",Map.of()));
+        String chain=contains+" AND Feature-link->Find";
+        var longer=queryRows(actor,mixed+chain+" ORDER BY Sample.Name");
+        assertEquals(List.of("s1","s3"),longer.stream()
+            .map(row->ValueCodec.map(row.get("values")).get("Sample.Name")).toList());
+        for(var row:longer)assertEquals(finds.getFirst(),
+            ValueCodec.map(ValueCodec.map(row.get("targets")).get("Find.Name")).get("objectId"));
+        String alternative="SELECT Area.Name, Find.Name WHERE (Area-link*2..2->Find AND Area.Name='empty') OR Area.Name='linked'";
+        var automatic=queryRows(actor,alternative);
+        assertEquals(1,automatic.size());
+        assertEquals("shortcut",ValueCodec.map(automatic.getFirst().get("values")).get("Find.Name"));
+
+        for(int i=0;i<2;i++)connect(actor,finds.get(i),samples.get(i));
+        var components=queryRows(actor,mixed+contains+" AND Find-link->Sample");
+        assertEquals(1,components.size());
+        assertEquals("s1",ValueCodec.map(components.getFirst().get("values")).get("Sample.Name"));
+        // Sample can now also be reached through the explicitly bound Find.
+        assertEquals(List.of("s1","s1","s3"),queryRows(actor,mixed+chain+" ORDER BY Sample.Name").stream()
+            .map(row->ValueCodec.map(row.get("values")).get("Sample.Name")).toList());
     }
 
     @Test void wildcardAndUuidSelectionsUseScopedDeclarations() {

@@ -23,7 +23,18 @@ class QueryTest {
             assertThrows(ExceptionHandler.DepositException.class,
                 ()->QueryParser.parse("SELECT A WHERE RELATED(A,B,'link',"+bound+")"),bound);
     }
-    @Test void scopeAndConnectivity(){var p=plan("SELECT A.Code WHERE A-r->B AND A-s->B",Map.of());System.out.println("Query generated Cypher: "+p.cypher+" parameters="+p.parameters);assertEquals(1,p.bindings.size());assertEquals(2,p.relations.size());assertThrows(ExceptionHandler.DepositException.class,()->plan("SELECT A,B WHERE A-r->B OR A.Code='x'",Map.of()));assertEquals(2,plan("SELECT A AS a, A AS b WHERE a-r->b",Map.of()).bindings.size());}
+    @Test void scopeAndConnectivity() {
+        var local=plan("SELECT A.Code WHERE A-r->B AND A-s->B",Map.of());
+        assertEquals(1,local.bindings.size());
+        assertTrue(local.expressions.cypher().contains("MEMBER_OF {namespaceId:$namespaceId}"));
+        assertTrue(local.expressions.parameters().values().containsAll(List.of("r","s")));
+        var mixed=plan("SELECT A,B WHERE A-r->B OR A.Code='x'",Map.of());
+        assertTrue(mixed.cypher.endsWith("RETURN o0 ORDER BY o0.id"));
+        assertEquals(List.of(1,0),mixed.executionPlan().branches().get().map(b->b.links().size()).toList());
+        assertEquals(2,plan("SELECT A AS a, A AS b WHERE a-r->b",Map.of()).bindings.size());
+        var scalar=plan("SELECT A,B WHERE A-r->B AND (A.N=1 OR B.N=2) AND (A.N=3 OR B.N=4)",Map.of());
+        assertEquals(1,scalar.executionPlan().branches().get().count());
+    }
     @Test void implicitPathsUseClassRoutesAndFilterTheRootBeforeExpansion() {
         var parsed=QueryParser.parse("SELECT Inventory.Code, Shelf.Code WHERE Inventory.Code=$key");
         var graph=Map.of("Inventory",Set.of("Location"),"Location",Set.of("Inventory","Shelf"),"Shelf",Set.of("Location"));

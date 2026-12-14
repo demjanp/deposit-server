@@ -72,20 +72,30 @@ public final class GetQueryRepository {
         var traversal=new ImplicitTraversal(check);
         Result result=tx.execute(plan.cypher(),plan.parameters());
         var iterator=new Spliterators.AbstractSpliterator<Map<String,Object>>(Long.MAX_VALUE,Spliterator.ORDERED) {
+            private boolean empty=true;
             @Override public boolean tryAdvance(java.util.function.Consumer<? super Map<String,Object>> action) {
                 check.run();
-                if(!result.hasNext()){result.close();return false;}
-                action.accept(result.next());
-                return true;
+                if(!result.hasNext()){
+                    result.close();
+                    if(empty&&plan.routes()!=null&&plan.expressions()!=null)evaluate(plan.expressions(),List.of(),check);
+                    return false;
+                }
+                empty=false;
+                try {
+                    action.accept(result.next());
+                    return true;
+                }catch(RuntimeException failure){
+                    result.close();
+                    throw failure;
+                }
             }
         };
-        Stream<Binding> bindings=StreamSupport.stream(iterator,false).onClose(result::close).flatMap(raw->{
-            if(plan.routes()!=null)return traversal.expand(plan,(Node)raw.get("o0"))
-                .map(objects->binding(objects,raw,check,deferGeometry,objectBindings));
-            var objects=new LinkedHashMap<String,Node>();
-            for(String name:plan.bindings().keySet())objects.put(name,(Node)raw.get(name));
-            return Stream.of(binding(objects,raw,check,deferGeometry,objectBindings));
-        });
+        var roots=StreamSupport.stream(iterator,false).onClose(result::close);
+        if(plan.routes()==null)return filter(plan,roots.map(raw->binding(Map.of("o0",(Node)raw.get("o0")),
+            Map.of(),check,deferGeometry,objectBindings)),check);
+        return roots.flatMap(raw->traversal.expand(plan,(Node)raw.get("o0"),deferGeometry,objectBindings));
+    }
+    private Stream<Binding> filter(ExecutionPlan plan,Stream<Binding> bindings,Runnable check) {
         if(plan.expressions()==null)return bindings;
         var source=bindings.iterator();
         var batches=new Spliterators.AbstractSpliterator<Binding>(Long.MAX_VALUE,Spliterator.ORDERED) {
@@ -119,7 +129,7 @@ public final class GetQueryRepository {
             var row=new HashMap<String,Object>();
             row.put("i",(long)rows.size());
             binding.objects().forEach((key,node)->row.put(key,node==null?null:CoreRepository.id(node)));
-            binding.raw().forEach((key,value)->{if(value instanceof Boolean)row.put(key,value);});
+            row.putAll(binding.raw());
             for(Field field:expressions.fields()){
                 Cell cell=binding.cell(field);
                 row.put(field.variable(),ValueCodec.nativeValue(field.type(),cell.value()));
@@ -169,87 +179,160 @@ public final class GetQueryRepository {
         private final Map<Node,Optional<String>> classIds=new HashMap<>();
         private int cachedNeighbors;
 
+        private Map<String,List<Step>> paths;
+        private final Set<String> intermediates=new HashSet<>();
+        private Map<String,Set<Node>> reachable;
+
         ImplicitTraversal(Runnable check) {this.check=check;}
 
-        Stream<Map<String,Node>> expand(ExecutionPlan plan,Node root) {
+        Stream<Binding> expand(ExecutionPlan plan,Node root,boolean deferGeometry,Set<String> objectBindings) {
             String rootClass=CoreRepository.id(core.objectClass(root));
-            var paths=plan.routes().byRoot().get(rootClass);
-            var intermediates=new HashSet<String>();
+            paths=plan.routes().byRoot().get(rootClass);
+            reachable=null;
+            intermediates.clear();
             for(var path:paths.values())for(Step step:path)intermediates.addAll(step.parents());
-            // Class UUIDs retain hidden witnesses. Only o0, o1, ... contribute to row identity.
-            Set<Map<String,Node>> rows=Set.of(Map.of("o0",root,rootClass,root));
-            Map<String,Set<Node>> reachable=null;
-            for(var binding:plan.bindings().entrySet()) {
-                String variable=binding.getKey();
-                if(variable.equals("o0"))continue;
-                Selection selection=binding.getValue();
-                var next=new HashSet<Map<String,Node>>();
-                for(String target:selection.classIds()) {
-                    check.run();
-                    List<Step> path=paths.get(target);
-                    if(path==null) {
-                        if(reachable==null)reachable=reachable(root,plan.routes().maxHops());
-                        for(var row:rows)extend(next,row,variable,reachable.getOrDefault(target,Set.of()),selection.objectIds());
-                        continue;
-                    }
-                    if(path.isEmpty()) {
-                        for(var row:rows)put(next,row,variable,null);
-                        continue;
-                    }
-                    Set<Map<String,Node>> partial=rows;
-                    for(Step step:path) {
-                        // Only intermediate Classes need a shared slot. Independent aliases of a leaf
-                        // can choose different Objects from the same concrete parent.
-                        boolean shared=intermediates.contains(step.classId());
-                        var extended=new HashSet<Map<String,Node>>();
-                        for(var row:partial) {
+            var unique=new HashMap<List<String>,Binding>();
+            var branches=plan.branches()==null?Stream.of(new Branch(List.of(),Map.of())):plan.branches().get();
+            branches.forEach(branch->{
+                check.run();
+                var seed=Map.of("o0",root,rootClass,root);
+                var rows=new HashSet<Map<String,Node>>();
+                complete(plan,Set.of(seed),branch.links(),rows);
+                var candidates=rows.stream().map(row->binding(row,branch.terms(),check,deferGeometry,objectBindings));
+                // Only a qualifying extension in this same alternative can subsume a null fragment.
+                try(var matches=filter(plan,candidates,check)) {
+                    var qualified=matches.toList();
+                    for(Binding b:qualified) {
+                        check.run();
+                        if(b.objects().containsValue(null)&&qualified.stream().anyMatch(other->{
                             check.run();
-                            if(row.containsKey(step.classId())) {
-                                extended.add(row);
-                                continue;
-                            }
-                            var candidates=new HashSet<Node>();
-                            for(String parent:step.parents()) {
-                                Node node=row.get(parent);
-                                if(node!=null)candidates.addAll(neighbors(node).getOrDefault(step.classId(),List.of()));
-                            }
-                            if(shared)extend(extended,row,step.classId(),candidates,null);
-                            else extend(extended,row,variable,candidates,selection.objectIds());
-                        }
-                        partial=extended;
-                    }
-                    if(!intermediates.contains(target)) {
-                        next.addAll(partial);
-                        continue;
-                    }
-                    for(var row:partial) {
-                        Node object=row.get(target);
-                        if(object!=null&&selection.objectIds()!=null&&!selection.objectIds().contains(CoreRepository.id(object)))object=null;
-                        put(next,row,variable,object);
+                            return b!=other&&b.objects().entrySet().stream().allMatch(e->
+                                e.getValue()==null||e.getValue().equals(other.objects().get(e.getKey())));
+                        }))continue;
+                        unique.putIfAbsent(b.ids(),b);
                     }
                 }
-                if(selection.classIds().isEmpty())for(var row:rows)put(next,row,variable,null);
-                rows=next;
-            }
-            var unique=new HashSet<Map<String,Node>>();
-            for(var row:rows) {
+            });
+            return unique.values().stream().sorted((a,b)->{
                 check.run();
-                var selected=new LinkedHashMap<String,Node>();
-                for(String key:plan.bindings().keySet())selected.put(key,row.get(key));
-                unique.add(selected);
-            }
-            return unique.stream().filter(row->!row.containsValue(null)||unique.stream().noneMatch(other->{
-                check.run();
-                // Distinct tuples agreeing on every non-null binding strictly extend this fragment.
-                return other!=row&&row.entrySet().stream().allMatch(e->e.getValue()==null||e.getValue().equals(other.get(e.getKey())));
-            })).sorted((a,b)->{
-                check.run();
-                for(String key:plan.bindings().keySet()) {
-                    int cmp=Comparator.nullsLast(Comparator.comparing(CoreRepository::id)).compare(a.get(key),b.get(key));
+                for(int i=0;i<a.ids().size();i++) {
+                    int cmp=Comparator.<String>nullsLast(Comparator.naturalOrder()).compare(a.ids().get(i),b.ids().get(i));
                     if(cmp!=0)return cmp;
                 }
                 return 0;
             });
+        }
+
+        private void complete(ExecutionPlan plan,Set<Map<String,Node>> rows,List<Link> links,Set<Map<String,Node>> out) {
+            var pending=new ArrayList<>(links);
+            while(!pending.isEmpty()&&!rows.isEmpty()) {
+                check.run();
+                var bound=rows.iterator().next().keySet();
+                Link link=pending.stream().filter(l->bound.contains(l.left())||bound.contains(l.right())).findFirst().orElse(null);
+                if(link==null) {
+                    // Another component can join through any of its automatically reachable endpoints.
+                    var endpoints=new LinkedHashSet<String>();
+                    for(Link l:pending){endpoints.add(l.left());endpoints.add(l.right());}
+                    for(String variable:endpoints) {
+                        var attached=automatic(plan,rows,variable);
+                        attached.removeIf(row->row.get(variable)==null);
+                        if(!attached.isEmpty())complete(plan,attached,pending,out);
+                    }
+                    return;
+                }
+                pending.remove(link);
+                boolean forward=bound.contains(link.left());
+                String start=forward?link.left():link.right(),end=forward?link.right():link.left();
+                // The native branch filter also checks every additional constraint on an assigned pair.
+                if(bound.contains(end))continue;
+                var next=new HashSet<Map<String,Node>>();
+                var params=new HashMap<>(plan.expressions().parameters());
+                for(var row:rows) {
+                    check.run();
+                    params.put("start",row.get(start));
+                    try(var result=tx.execute(forward?link.fromLeft():link.fromRight(),params)) {
+                        while(result.hasNext()) {
+                            check.run();
+                            var match=result.next();
+                            Node node=(Node)match.get(end);
+                            var copy=new HashMap<>(row);
+                            copy.put(end,node);
+                            witness(copy,node);
+                            for(Object via:(List<?>)match.get("via"))witness(copy,(Node)via);
+                            next.add(copy);
+                        }
+                    }
+                }
+                rows=next;
+            }
+            if(rows.isEmpty())return;
+            for(String variable:plan.bindings().keySet())
+                if(!rows.iterator().next().containsKey(variable))rows=automatic(plan,rows,variable);
+            for(var row:rows) {
+                check.run();
+                // Only logical slots, never hidden Class witnesses, contribute to tuple identity.
+                var selected=new LinkedHashMap<String,Node>();
+                for(String key:plan.bindings().keySet())selected.put(key,row.get(key));
+                out.add(selected);
+            }
+        }
+
+        private void witness(Map<String,Node> row,Node node) {
+            String clazz=CoreRepository.id(core.objectClass(node));
+            if(intermediates.contains(clazz))row.putIfAbsent(clazz,node);
+        }
+
+        private Set<Map<String,Node>> automatic(ExecutionPlan plan,Set<Map<String,Node>> rows,String variable) {
+            Selection selection=plan.bindings().get(variable);
+            var next=new HashSet<Map<String,Node>>();
+            for(String target:selection.classIds()) {
+                check.run();
+                List<Step> path=paths.get(target);
+                if(path==null) {
+                    if(reachable==null)reachable=reachable(rows.iterator().next().get("o0"),plan.routes().maxHops());
+                    for(var row:rows)extend(next,row,variable,reachable.getOrDefault(target,Set.of()),selection.objectIds());
+                    continue;
+                }
+                if(path.isEmpty()) {
+                    for(var row:rows)put(next,row,variable,null);
+                    continue;
+                }
+                Set<Map<String,Node>> partial=rows;
+                for(Step step:path) {
+                    boolean shared=intermediates.contains(step.classId());
+                    var extended=new HashSet<Map<String,Node>>();
+                    for(var row:partial) {
+                        check.run();
+                        // An additional alias gets its own leaf even when this Class connects siblings.
+                        Node witness=row.get(step.classId());
+                        boolean alias=target.equals(step.classId())&&witness!=null&&
+                            plan.bindings().keySet().stream().anyMatch(k->witness.equals(row.get(k)));
+                        if(!alias&&row.containsKey(step.classId())) {
+                            extended.add(row);
+                            continue;
+                        }
+                        var candidates=new HashSet<Node>();
+                        for(String parent:step.parents()) {
+                            Node node=row.get(parent);
+                            if(node!=null)candidates.addAll(neighbors(node).getOrDefault(step.classId(),List.of()));
+                        }
+                        if(shared&&!alias)extend(extended,row,step.classId(),candidates,null);
+                        else extend(extended,row,variable,candidates,selection.objectIds());
+                    }
+                    partial=extended;
+                }
+                for(var row:partial) {
+                    if(row.containsKey(variable)) {
+                        next.add(row);
+                        continue;
+                    }
+                    Node object=row.get(target);
+                    if(object!=null&&selection.objectIds()!=null&&!selection.objectIds().contains(CoreRepository.id(object)))object=null;
+                    put(next,row,variable,object);
+                }
+            }
+            if(selection.classIds().isEmpty())for(var row:rows)put(next,row,variable,null);
+            return next;
         }
         private void extend(Set<Map<String,Node>> out,Map<String,Node> row,String key,Set<Node> candidates,Set<String> ids) {
             boolean matched=false;

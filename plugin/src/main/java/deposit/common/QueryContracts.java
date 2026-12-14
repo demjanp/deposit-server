@@ -17,13 +17,18 @@ public final class QueryContracts {
     /** Per root Class, ordered shortest-path steps for each declared destination. */
     public record Routes(Map<String,Map<String,List<Step>>> byRoot,Integer maxHops) {}
 
+    /** Native path expansion from either bound endpoint. */
+    public record Link(String left,String right,String fromLeft,String fromRight) {}
+    public record Branch(List<Link> links,Map<String,Object> terms) {}
+
     public record Expressions(String cypher,Map<String,Object> parameters,Set<Field> fields) {}
 
     /** Immutable repository input. Binding iteration order determines returned Object columns. */
     public record ExecutionPlan(String cypher, Map<String,Object> parameters,
-                                Map<String,Selection> bindings, List<Field> fields, Routes routes, Expressions expressions) {
+                                Map<String,Selection> bindings, List<Field> fields, Routes routes, Expressions expressions,
+                                java.util.function.Supplier<java.util.stream.Stream<Branch>> branches) {
         public ExecutionPlan(String cypher,Map<String,Object> parameters,Map<String,Selection> bindings,List<Field> fields) {
-            this(cypher,parameters,bindings,fields,null,null);
+            this(cypher,parameters,bindings,fields,null,null,null);
         }
         public ExecutionPlan {
             parameters = Collections.unmodifiableMap(new LinkedHashMap<>(parameters));
