@@ -1,6 +1,6 @@
 # Query guide
 
-`deposit.get.query` accepts Deposit Query Language text, a parameter map, options and a Deposit token. It is not Cypher. Use Cypher Shell to call the procedure over Bolt.
+`deposit.get.query` accepts Deposit Query Language (DQL) text, a parameter map, options and a Deposit token. Use uppercase DQL clauses. Neo4j evaluates native Cypher 25 expressions in `WHERE` and aggregate arguments. Graph access goes through DQL selectors and relationships in the active Namespace. Use Cypher Shell to call the procedure over Bolt.
 
 ```cypher
 CALL deposit.get.query(
@@ -20,9 +20,20 @@ The sample graph in the [quickstart](quickstart.md) provides `Specimen.Code`, `S
 SELECT Specimen.Code
 SELECT Specimen.Code AS code, Specimen.Mass AS mass
 SELECT Specimen AS specimen
+SELECT Specimen.*
+SELECT *
+SELECT *.Code
+SELECT *.*
+SELECT OBJ($ids) AS item
+SELECT OBJ($ids).Code
+SELECT OBJ($ids).*
 ```
 
 A Class name selects matching Objects. A `Class.Descriptor` selects that value. Use `AS` to give a result a short name.
+
+`Specimen.*` expands every declared Descriptor, even when no Object has a value. `*` selects Objects across Classes, `*.Code` includes Classes declaring Code and `*.*` expands every declared Class/Descriptor pair. Each row binds one Class alternative. Columns use Class-qualified names such as `Specimen.Code` and `Context.Code`. Cells for other Classes have false presence and null targets.
+
+Pass one UUID string or a list of UUID strings as `ids`. You can also write one or more comma-separated UUID string literals inside `OBJ(...)`. Only live Objects in the active Namespace can match. Their Classes determine the available fields. Use the same selector as an arrow endpoint.
 
 Use `SELECT DISTINCT` to return unique projected rows. For example, `SELECT DISTINCT Specimen.Mass AS mass` collapses duplicate Mass projections.
 
@@ -33,11 +44,23 @@ SELECT Specimen.Code WHERE Specimen.Mass > 10
 SELECT Specimen.Code WHERE Specimen.Code IN ['S-01', 'S-03']
 SELECT Specimen.Code WHERE Specimen.Mass IS MISSING
 SELECT Specimen.Code WHERE Specimen.Mass IS NULL AND Specimen.Mass IS NOT MISSING
+SELECT Specimen.Code WHERE Specimen IN $ids AND Context IS NOT NULL
+SELECT Specimen.Code WHERE Specimen = $id
+SELECT Specimen.Code WHERE Specimen.Code <> Context.Code AND abs(Specimen.Mass * $scale) > 10
+SELECT Specimen.Code AS "Sample code" WHERE toLower(`Sample code`) STARTS WITH 's' ORDER BY "Sample code"
 ```
 
 Use `$name` parameters and provide their values in the second procedure argument. Parameters keep values separate from query text.
 
-Comparisons support `=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`, and `IN`. Combine predicates with `AND`, `OR`, and `NOT`, and use parentheses to group them.
+In predicates an Object or Object alias evaluates to its UUID, or null for an unmatched binding. Compare Objects by identity, test membership with `IN`, or test existence with `IS NOT NULL`. Selecting an Object still returns the Object. Only true predicates keep rows, so comparisons that evaluate to null drop out.
+
+Use native arithmetic, comparisons, functions, type tests, `CASE` and collection expressions. For example, with the corresponding Descriptors declared on Find, these filters access a List, a DDict, a DateTime, a Point, a DGeometry and a DResource.
+
+```text
+SELECT Find.Name WHERE any(x IN Find.Measurements WHERE x > 10) AND Find.Attributes.material = 'bone'
+SELECT Find.Name WHERE Find.Recorded.year = 2026 AND Find.Location.x > 0
+SELECT Find.Name WHERE Find.Shape.srid = 4326 AND Find.Photo.resourceId = $resourceId
+```
 
 `IS NULL` matches both a missing Descriptor and an explicit null value. Add `IS NOT MISSING` to select only explicit nulls. Query results include `presence` metadata so clients can distinguish a present null from a missing value.
 
@@ -57,7 +80,14 @@ For bounded paths, give both limits:
 SELECT Specimen.Code WHERE Specimen-*1..3->Context
 ```
 
-Explicit paths use caller-supplied positive hop bounds. Automatic connectivity and subgraph export share a default of 16 hops. For automatic connectivity, pass a positive integer to change it.
+Explicit paths use caller-supplied positive hop bounds. For directed set matching, use a binding, UUID or list of UUIDs on each side.
+
+```text
+SELECT Specimen.Code WHERE RELATED(Specimen, $contextIds, 'foundIn')
+SELECT OBJ($ids) AS s WHERE RELATED($ids, $contextIds, 'foundIn')
+```
+
+Both sets must be nonempty. Every left member must have a matching outgoing relationship to some right member and every right member must receive one from the left. Different members can match different partners. Unknown or out-of-scope members fail this test.
 
 ## Aggregate and sort
 
@@ -66,11 +96,13 @@ SELECT COUNT(Specimen) AS count
 SELECT AVG(Specimen.Mass) AS mean, MAX(Specimen.Mass) AS largest
 SELECT PERCENTILE(Specimen.Mass, 0.5) AS median
 SELECT COUNT(DISTINCT Specimen.Mass) AS distinctMasses
+SELECT Context.Code, SUM(toFloat(Specimen.Mass) * $scale) AS "Total mass" GROUP BY Context
+SELECT Specimen.Code, Specimen.Mass GROUP BY Specimen.Mass
 SELECT Context.Code AS context, COUNT(Specimen) AS specimens WHERE Specimen-foundIn->Context
 SELECT Specimen.Code AS code ORDER BY code DESC
 ```
 
-Supported aggregates are `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `STDEV` and `PERCENTILE`. Aggregate results need aliases. `PERCENTILE` requires a numeric fraction from `0` to `1` as its second argument. `COLLECT` is a separate value stream, for example `SELECT COLLECT(Specimen.Mass) AS mass`.
+Give each aggregate an alias. `COUNT(Specimen)` counts non-null Object bindings, while `COUNT(Specimen.Mass)` counts non-null values. `SUM` requires numbers. Convert numeric text explicitly with `toFloat` or `toInteger`. Other aggregates include `AVG`, `MIN`, `MAX`, sample `STDEV` and continuous `PERCENTILE` with a fraction from 0 to 1. Use `DISTINCT` inside the call to discard duplicate inputs. Standalone `SELECT COLLECT(DISTINCT Specimen.Mass) AS mass` streams one row per distinct non-null value.
 
 Without `GROUP BY`, an aggregate query groups on every ordinary selection. Use `GROUP BY` before `ORDER BY` to choose keys independently of the result columns, even without aggregates. For example, `SELECT Context.Code, COUNT(Specimen) AS specimens GROUP BY Context` keeps different Context Objects separate even when their codes match. Object keys use UUIDs. Descriptor keys include the value, type and presence, so a missing value and an explicit null form separate groups.
 
@@ -78,7 +110,7 @@ When other selected values vary within a group, they all come from the same firs
 
 ## Names and binding
 
-Quote Class or Descriptor names containing spaces or special characters with double quotes. For example: `SELECT "Sample set"."Dry mass" AS mass`.
+Double-quote Class names, Descriptor names and aliases containing spaces or special characters. Double an embedded quote, as in `SELECT "Sample set"."Dry mass" AS "Mass in ""g"""`. Use the exact alias in `ORDER BY` and backticks around non-simple identifiers in native expressions.
 
 To select two Objects of the same Class, use aliases:
 
@@ -86,9 +118,11 @@ To select two Objects of the same Class, use aliases:
 SELECT Specimen AS a, Specimen AS b WHERE a-relatedTo->b
 ```
 
-Selected Objects must be connected by explicit relationship predicates or the query's automatic same-Namespace connectivity rule. Disconnected bindings are rejected to prevent accidental Cartesian results.
+When using explicit arrows between selected Objects, connect the bindings in every Boolean alternative. A disconnected alternative is rejected to prevent accidental Cartesian results.
 
-For implicit queries whose selected Classes are connected by declared Class relationships, the first binding acts as the root. Other selections follow the shortest declared Class paths from that root, within the automatic hop bound. A selection without a matching Object along those paths returns null with its presence flag unset. Explicit relationship predicates match the Object paths specified in the query.
+Automatic matching starts from the first ordinary selection, or the first aggregate input binding if there are no ordinary selections. It follows the shortest declared Class paths, including equally short alternatives, and uses scoped graph reachability when no Class route applies. Branches sharing an intermediate Object stay together even if it is hidden. Repeated paths to the same binding count once. Missing branches yield null with false presence while the root and matching siblings remain available to `WHERE`.
+
+Automatic matching has no default hop limit. Pass a positive integer `maxHops` to bound it. Explicit arrows keep their own bounds. Subgraph export still defaults to 16 hops.
 
 ## Large results
 

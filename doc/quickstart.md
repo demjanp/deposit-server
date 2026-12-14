@@ -101,14 +101,14 @@ CALL deposit.get.query('SELECT Specimen.Code AS code WHERE Specimen-foundIn->Con
 YIELD data RETURN data;
 ```
 
-Count the connected specimens:
+Count specimens and total their mass for each Context Object.
 
 ```cypher
-CALL deposit.get.query('SELECT COUNT(Specimen) AS specimens WHERE Specimen-foundIn->Context', {}, {}, $token)
+CALL deposit.get.query('SELECT Context.Code, COUNT(Specimen) AS specimens, SUM(Specimen.Mass) AS "Total mass" WHERE Specimen-foundIn->Context GROUP BY Context', {}, {}, $token)
 YIELD data RETURN data;
 ```
 
-The first query returns `S-01` with Mass `10.0`, `S-02` with Mass `20.0`, and `S-03` with Mass marked missing in `presence`. The second returns `S-01` and `S-02`. The third returns `2`. See the [query guide](query-language.md) for more examples.
+The first query returns `S-01` with Mass `10.0`, `S-02` with Mass `20.0`, and `S-03` with Mass marked missing in `presence`. The second returns `S-01` and `S-02`. The third returns one row for `C-01` with `2` specimens and a total mass of `30.0`. See the [query guide](query-language.md) for more examples.
 
 ## 6. Convert a native result to portable data
 

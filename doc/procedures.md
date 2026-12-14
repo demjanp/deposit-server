@@ -724,6 +724,7 @@ CALL deposit.get.patternPage(null, {pageSize: 20}, $token) YIELD data RETURN dat
 
 ### deposit.get.query
 Purpose: Run a Deposit Query Language query and stream its rows.
+Both query procedures accept a positive integer `maxHops` for automatic matching (unlimited by default) and a nonnegative integer `timeoutMs` (0 disables the deadline). See the [query guide](query-language.md) for selectors, native expressions and grouping.
 Inputs: query (String), parameters (Map<String,Object>), options (Map<String,Object>), token (String).
 Access: Namespace viewer.
 Example:
@@ -734,7 +735,8 @@ CALL deposit.get.query('SELECT Specimen.Code AS code ORDER BY code', {}, {}, $to
 
 ### deposit.get.queryPage
 Purpose: Run a Deposit Query Language query and return one page.
-The returned map always contains `columns`, `rows`, `nextCursor` and the integer Namespace `revision`. Each row includes `values`, `presence` and `targets`. See [query page identities](query-language.md#query-page-identities). This changes the response for strict clients without changing any input or YIELD field.
+In addition to the stream options, pass `pageSize` (1–1,000, default 200) and, for subsequent pages, the previous `nextCursor` as `cursor`.
+The returned map always contains `columns`, `rows`, `nextCursor` and the integer Namespace `revision`. Each row includes `values`, `presence` and `targets`. See [query page identities](query-language.md#query-page-identities).
 Inputs: query (String), parameters (Map<String,Object>), options (Map<String,Object>), token (String).
 Access: Namespace viewer.
 Example:
