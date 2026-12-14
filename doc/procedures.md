@@ -736,13 +736,13 @@ CALL deposit.get.query('SELECT Specimen.Code AS code ORDER BY code', {}, {}, $to
 ### deposit.get.queryPage
 Purpose: Run a Deposit Query Language query and return one page.
 In addition to the stream options, pass `pageSize` (1–1,000, default 200) and, for subsequent pages, the previous `nextCursor` as `cursor`.
-The returned map always contains `columns`, `rows`, `nextCursor` and the integer Namespace `revision`. Each row includes `values`, `presence` and `targets`. See [query page identities](query-language.md#query-page-identities).
+The returned map always contains `columns`, `rows`, `nextCursor` and the integer Namespace `revision`. Each row includes `values`, `presence` and `targets`. In grouped rows, eligible ordinary cells identify the displayed representative. A write through a target addresses just that Object. Aggregates and COLLECT have null targets. See [query page identities](query-language.md#query-page-identities).
 Inputs: query (String), parameters (Map<String,Object>), options (Map<String,Object>), token (String).
 Access: Namespace viewer.
 Example:
 
 ```cypher
-CALL deposit.get.queryPage('SELECT Specimen.Code AS code ORDER BY code', {}, {}, $token) YIELD data RETURN data;
+CALL deposit.get.queryPage('SELECT Context.Code AS code, COUNT(Specimen) AS specimens GROUP BY Context ORDER BY code', {}, {}, $token) YIELD data RETURN data;
 ```
 
 ### deposit.get.relationship

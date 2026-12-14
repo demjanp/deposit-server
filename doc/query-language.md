@@ -35,6 +35,8 @@ A Class name selects matching Objects. A `Class.Descriptor` selects that value. 
 
 Pass one UUID string or a list of UUID strings as `ids`. You can also write one or more comma-separated UUID string literals inside `OBJ(...)`. Only live Objects in the active Namespace can match. Their Classes determine the available fields. Use the same selector as an arrow endpoint.
 
+Each wildcard expands in its place in the SELECT list, including `OBJ($ids).*`. Classes follow stored Class order, then Class UUID for ties. Within each Class, Descriptors follow stored ClassDescriptor order, then declaration UUID for ties. Streams, pages and query exports use this column order. `ORDER BY` affects rows only.
+
 Use `SELECT DISTINCT` to return unique projected rows. For example, `SELECT DISTINCT Specimen.Mass AS mass` collapses duplicate Mass projections.
 
 ## Filter values
@@ -85,9 +87,22 @@ Explicit paths use caller-supplied positive hop bounds. For directed set matchin
 ```text
 SELECT Specimen.Code WHERE RELATED(Specimen, $contextIds, 'foundIn')
 SELECT OBJ($ids) AS s WHERE RELATED($ids, $contextIds, 'foundIn')
+SELECT Specimen.Code WHERE RELATED(Specimen, $contextIds, 'foundIn', 3)
+SELECT Specimen.Code WHERE RELATED(Specimen, $contextIds, '*', 2)
 ```
 
-Both sets must be nonempty. Every left member must have a matching outgoing relationship to some right member and every right member must receive one from the left. Different members can match different partners. Unknown or out-of-scope members fail this test.
+`RELATED` follows one outgoing edge by default. An optional positive integer literal gives the maximum path length, so `3` allows one through three edges. Every edge must carry the given label. Use `'*'` for any label, including paths that change labels. All Objects along the path must be live members in the active Namespace and every edge must belong to it. Reaching the starting Object requires an actual cycle or self-edge.
+
+Both sets must be nonempty. Every left member must reach at least one right member and every right member must be reachable from the left. Members can share partners. Duplicate UUIDs have no effect. Unknown, deleted or out-of-scope members fail coverage.
+
+Repeating the same unaliased Class asks which Objects participate at either end of a qualifying path within that Class. The same label and length rules apply.
+
+```text
+SELECT Feature.Name WHERE RELATED(Feature, Feature, 'disturbs')
+SELECT Feature.Name WHERE NOT RELATED(Feature, Feature, 'disturbs')
+```
+
+For A → B → C with label `disturbs` and isolated D, the first query returns A, B and C once each. The second returns D. By contrast, `Feature-disturbs->Feature` requires a self-edge. Use separate aliases to select pairs.
 
 ## Aggregate and sort
 
@@ -106,7 +121,7 @@ Give each aggregate an alias. `COUNT(Specimen)` counts non-null Object bindings,
 
 Without `GROUP BY`, an aggregate query groups on every ordinary selection. Use `GROUP BY` before `ORDER BY` to choose keys independently of the result columns, even without aggregates. For example, `SELECT Context.Code, COUNT(Specimen) AS specimens GROUP BY Context` keeps different Context Objects separate even when their codes match. Object keys use UUIDs. Descriptor keys include the value, type and presence, so a missing value and an explicit null form separate groups.
 
-When other selected values vary within a group, they all come from the same first matching binding in the server's internal UUID order. Grouped rows have no edit targets. Without `ORDER BY`, result order is unspecified.
+When other selected values vary within a group, they all come from the same first matching binding in the server's internal UUID order. [Page targets](#query-page-identities) identify the Objects in that representative binding. Without `ORDER BY`, result order is unspecified.
 
 ## Names and binding
 
@@ -118,9 +133,17 @@ To select two Objects of the same Class, use aliases:
 SELECT Specimen AS a, Specimen AS b WHERE a-relatedTo->b
 ```
 
-When using explicit arrows between selected Objects, connect the bindings in every Boolean alternative. A disconnected alternative is rejected to prevent accidental Cartesian results.
-
 Automatic matching starts from the first ordinary selection, or the first aggregate input binding if there are no ordinary selections. It follows the shortest declared Class paths, including equally short alternatives, and uses scoped graph reachability when no Class route applies. Branches sharing an intermediate Object stay together even if it is hidden. Repeated paths to the same binding count once. Missing branches yield null with false presence while the root and matching siblings remain available to `WHERE`.
+
+```text
+SELECT Area.Name, Feature.Name, Find.Name WHERE Area-contains->Feature
+SELECT Area.Name, Find.Name WHERE Area-contains->Find OR Area.Name = 'A2'
+SELECT Area.Name, Find.Name WHERE NOT Area-contains->Find OR Area.Name = 'A2'
+```
+
+Positive arrows and `RELATED` between bindings constrain the actual pair. Automatic matching connects the remaining bindings. In the first query, when the route to Find passes through Feature, it uses the Feature that Area contains. A missing Find leaves a null cell.
+
+Each Boolean alternative can qualify independently. In the second query A2 also returns its automatically connected Finds, or a null Find if none match. Unrelated Finds stay out. The third query tests the negated arrow on automatically matched bindings. An absent endpoint makes the arrow false. Only true alternatives qualify, and overlapping alternatives count each complete tuple of Object identities and null slots once before grouping or paging.
 
 Automatic matching has no default hop limit. Pass a positive integer `maxHops` to bound it. Explicit arrows keep their own bounds. Subgraph export still defaults to 16 hops.
 
@@ -132,6 +155,6 @@ Automatic matching has no default hop limit. Pass a positive integer `maxHops` t
 
 Every page includes the Namespace revision checked during that read, including empty and last pages. Each row has a `targets` map keyed by the same output names as `values` and `presence`. For example, `SELECT Specimen.Code AS code` returns the bound Object UUID in `targets.code.objectId` and `Code` in `targets.code.descriptor`. A projected Object has a null descriptor. Missing and explicitly null values on a bound Object retain their targets. An unmatched Object has a null target.
 
-Aggregates, groups and COLLECT return null targets. DISTINCT retains a target only if that binding's Object is explicitly projected. Identity never changes which rows are returned. Use the page revision to detect stale edits and respect normal write permissions. A target conveys no write authority. The native streaming procedure keeps its existing columns.
+In a grouped row, ordinary cells retain the targets of the displayed representative. For example, in `SELECT Context.Code, COUNT(Specimen) AS specimens GROUP BY Context.Code`, editing through the Code target changes only that one Context, even when several share the code. Aggregates and COLLECT have null targets. DISTINCT retains a target only if that binding's Object is explicitly projected, including in grouped results. Use the page revision to detect stale edits and respect normal write permissions. A target conveys no write authority. The native streaming procedure keeps its existing columns.
 
 See the [procedure reference](procedures.md) for exact procedure signatures and call templates.
