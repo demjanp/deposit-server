@@ -557,6 +557,10 @@ class OperationAttemptTest {
                 assertEquals(i<2?Map.of("objectId",finds.get(i),"descriptor","Name"):null,targets.get("Find.Name"));
             }
         }
+        var counts=queryRows(actor,"SELECT Area.Name, COUNT(Find) AS finds, COUNT(Sample) AS samples "+
+            "GROUP BY Area ORDER BY Area.Name");
+        assertEquals(Map.of("Area.Name","empty","finds",0L,"samples",0L),counts.getFirst().get("values"));
+        assertEquals(Map.of("Area.Name","linked","finds",2L,"samples",3L),counts.getLast().get("values"));
         var pair=queryRows(actor,"SELECT Area.Name, OBJ('"+features.get(0)+"') AS a, OBJ('"+features.get(1)+"') AS b WHERE Area.Name='linked'");
         assertEquals(1,pair.size());
         var targets=ValueCodec.map(pair.getFirst().get("targets"));
@@ -568,6 +572,8 @@ class OperationAttemptTest {
         var cycleTargets=ValueCodec.map(queryRows(actor,cycle).getFirst().get("targets"));
         assertEquals(area,ValueCodec.map(cycleTargets.get("b")).get("objectId"));
         assertEquals(3,queryRows(actor,"SELECT Area.Name, Find.Name").size());
+        assertEquals(Map.of("Area.Name","linked","n",2L),queryRows(actor,
+            "SELECT Area.Name, COUNT(Find) AS n WHERE Area.Name='linked' GROUP BY Area").getFirst().get("values"));
         assertEquals(1,queryRows(actor,"SELECT Area.Name WHERE Area-link->OBJ('"+features.getFirst()+"')").size());
         assertTrue(queryRows(actor,"SELECT Area.Name WHERE OBJ('"+features.getFirst()+"')-link->Area").isEmpty());
     }
@@ -698,13 +704,81 @@ class OperationAttemptTest {
         assertCypherError("REVISION_CONFLICT",()->cypher(actor.control,page,params));
     }
 
+    @Test void nativeQueryAggregates() {
+        Actor actor=actor();
+        tracked(actor,actor.namespace,"deposit.create.class",List.of("Find",Map.of("descriptors",List.of(
+            Map.of("name","Weight","type","String"),Map.of("name","N","type","Integer")))));
+        String query="SELECT COUNT(Find) AS objects, COUNT(Find.Weight) AS weights, SUM(Find.N) AS n, "+
+            "SUM(toFloat(Find.Weight)) AS total, AVG(Find.N) AS mean, MIN(Find.Weight) AS least, "+
+            "MAX(toInteger(Find.Weight)) AS largest, STDEV(Find.N) AS sd, PERCENTILE(Find.N,0.25) AS low";
+        var empty=queryPage(actor,query,Map.of(),Map.of());
+        assertEquals(List.of("Integer","Integer","Integer","Float","Float","String","Integer","Float","Float"),
+            ((List<?>)empty.get("columns")).stream().map(c->ValueCodec.map(c).get("type")).toList());
+        var row=ValueCodec.map(((List<?>)empty.get("rows")).getFirst());
+        assertEquals(Json.map("objects",0L,"weights",0L,"n",0L,"total",0.0,"mean",null,"least",null,
+            "largest",null,"sd",0.0,"low",null),row.get("values"));
+        assertTrue(ValueCodec.map(row.get("presence")).values().stream().allMatch(Boolean.TRUE::equals));
+        assertTrue(queryRows(actor,query+" GROUP BY Find").isEmpty());
+        assertCypherError("TYPE_CONFLICT",()->queryRows(actor,"SELECT SUM(CASE WHEN Find.N=1 THEN 1 ELSE 2.5 END) AS total"));
+        for(long n:List.of(10L,20L))tracked(actor,actor.namespace,"deposit.create.object",
+            List.of("Find",Map.of("descriptors",Map.of("N",n,"Weight",Long.toString(n)))));
+        tracked(actor,actor.namespace,"deposit.create.object",List.of("Find",Map.of("descriptors",Json.map("Weight",null))));
+        tracked(actor,actor.namespace,"deposit.create.object",List.of("Find",Map.of()));
+        var values=ValueCodec.map(queryRows(actor,query).getFirst().get("values"));
+        assertEquals(4L,values.get("objects"));
+        assertEquals(2L,values.get("weights"));
+        assertEquals(30L,values.get("n"));
+        assertEquals(30.0,values.get("total"));
+        assertEquals(15.0,values.get("mean"));
+        assertEquals("10",values.get("least"));
+        assertEquals(20L,values.get("largest"));
+        assertEquals(12.5,values.get("low"));
+        assertEquals(Math.sqrt(50),((Number)values.get("sd")).doubleValue(),1e-12);
+        var distinct=queryRows(actor,"SELECT SUM(DISTINCT Find.N / Find.N) AS n, COUNT(DISTINCT Find.N>0) AS yes");
+        assertEquals(Map.of("n",1L,"yes",1L),distinct.getFirst().get("values"));
+        var collected=queryRows(actor,"SELECT COLLECT(DISTINCT toInteger(Find.Weight)) AS n ORDER BY n");
+        assertEquals(List.of(Map.of("n",10L),Map.of("n",20L)),collected.stream().map(r->r.get("values")).toList());
+        assertNull(ValueCodec.map(collected.getFirst().get("targets")).get("n"));
+        assertCypherError("TYPE_CONFLICT",()->queryRows(actor,"SELECT SUM(Find.Weight) AS total"));
+        assertCypherError("LIMIT_EXCEEDED",()->queryRows(actor,"SELECT SUM(9223372036854775807) AS total WHERE Find IS NOT NULL"));
+        assertCypherError("LIMIT_EXCEEDED",()->queryRows(actor,"SELECT SUM(1.7976931348623157e308) AS total WHERE Find IS NOT NULL"));
+        var mixed=queryPage(actor,"SELECT SUM(CASE WHEN Find.N=10 THEN 1 ELSE 2.5 END) AS total GROUP BY Find ORDER BY total",
+            Map.of(),Map.of("pageSize",1L));
+        assertEquals(List.of(Map.of("name","total","type","Float")),mixed.get("columns"));
+        assertEquals(Map.of("total",1.0),ValueCodec.map(((List<?>)mixed.get("rows")).getFirst()).get("values"));
+    }
+
+    private List<Map<String,Object>> streamAndPages(Actor actor,String query) {
+        var stream=(List<?>)cypher(actor.control,"CALL deposit.get.query($query, {}, {}, $token) YIELD data, columns, presence "+
+            "RETURN collect({values:data,columns:columns,presence:presence}) AS rows",Map.of("query",query,"token",actor.token)).get("rows");
+        assertTrue(stream.size()>1);
+        var rows=new ArrayList<Map<String,Object>>();
+        var options=Json.map("pageSize",1L);
+        for(Object result:stream){
+            var page=queryPage(actor,query,Map.of(),options);
+            var expected=ValueCodec.map(result);
+            assertEquals(expected.get("columns"),page.get("columns"));
+            var part=(List<?>)page.get("rows");
+            assertEquals(1,part.size());
+            var row=ValueCodec.map(part.getFirst());
+            assertEquals(expected.get("values"),row.get("values"));
+            assertEquals(expected.get("presence"),row.get("presence"));
+            rows.add(row);
+            if(rows.size()==stream.size())assertNull(page.get("nextCursor"));
+            else options.put("cursor",assertInstanceOf(String.class,page.get("nextCursor")));
+        }
+        return rows;
+    }
+
     @Test void pageTargetsPreserveBindingsWithoutChangingGroups() {
         Actor actor=actor();
         tracked(actor,actor.namespace,"deposit.create.class",
-            List.of("Sample",Map.of("descriptors",List.of(Map.of("name","Name","type","String")))));
-        var ids=new HashSet<>();
-        for(int i=0;i<2;i++)ids.add(tracked(actor,actor.namespace,"deposit.create.object",
-            List.of("Sample",Map.of("descriptors",Map.of("Name","same")))).get("id"));
+            List.of("Sample",Map.of("descriptors",List.of(Map.of("name","Name","type","String"),
+                Map.of("name","Rank","type","Integer")))));
+        var ranks=new HashMap<Object,Long>();
+        for(long i=1;i<=2;i++)ranks.put(tracked(actor,actor.namespace,"deposit.create.object",
+            List.of("Sample",Map.of("descriptors",Map.of("Name","same","Rank",i)))).get("id"),i);
+        var ids=ranks.keySet();
         var missing=tracked(actor,actor.namespace,"deposit.create.object",List.of("Sample",Map.of())).get("id");
         var explicit=tracked(actor,actor.namespace,"deposit.create.object",
             List.of("Sample",Map.of("descriptors",Json.map("Name",null)))).get("id");
@@ -729,6 +803,44 @@ class OperationAttemptTest {
             assertEquals(1,grouped.size());
             assertTrue(ValueCodec.map(ValueCodec.map(grouped.getFirst()).get("targets")).values().stream().allMatch(Objects::isNull));
         }
+        var wildcard=streamAndPages(actor,"SELECT *.* ORDER BY Sample.Name");
+        assertEquals(4,wildcard.size());
+        for(var row:wildcard){
+            var target=ValueCodec.map(ValueCodec.map(row.get("targets")).get("Sample.Name"));
+            assertEquals("Name",target.get("descriptor"));
+            if(ValueCodec.map(row.get("values")).get("Sample.Name")==null)
+                assertEquals(Boolean.TRUE.equals(ValueCodec.map(row.get("presence")).get("Sample.Name"))?explicit:missing,target.get("objectId"));
+        }
+        var groups=rows.apply("SELECT Sample.Name AS label, COUNT(Sample) AS n GROUP BY label ORDER BY label");
+        assertEquals(3,groups.size());
+        assertEquals(Map.of("label","same","n",2L),ValueCodec.map(groups.getFirst()).get("values"));
+        assertNotEquals(ValueCodec.map(groups.get(1)).get("presence"),ValueCodec.map(groups.get(2)).get("presence"));
+        var representatives=rows.apply("SELECT Sample AS s, s.Name AS label, s.Rank AS rank GROUP BY s.Name ORDER BY label");
+        assertEquals(3,representatives.size());
+        var first=ValueCodec.map(representatives.getFirst());
+        var chosen=ids.stream().map(Object::toString).min(String::compareTo).orElseThrow();
+        assertEquals(chosen,ValueCodec.map(ValueCodec.map(first.get("values")).get("s")).get("id"));
+        assertEquals(ranks.get(chosen),ValueCodec.map(first.get("values")).get("rank"));
+        assertTrue(ValueCodec.map(first.get("targets")).values().stream().allMatch(Objects::isNull));
+        assertEquals(4,rows.apply("SELECT Sample AS s GROUP BY s, s.Name").size());
+        String grouped="SELECT Sample.Name AS label, SUM(Sample.Rank) AS n WHERE Sample.Name IS NOT NULL GROUP BY Sample ORDER BY label";
+        var identity=streamAndPages(actor,grouped);
+        assertEquals(2,identity.size());
+        assertEquals(Set.of(1L,2L),identity.stream().map(item->ValueCodec.map(item.get("values")).get("n"))
+            .collect(java.util.stream.Collectors.toSet()));
+        for(var item:identity){
+            assertEquals("same",ValueCodec.map(item.get("values")).get("label"));
+            assertTrue(ValueCodec.map(item.get("targets")).values().stream().allMatch(Objects::isNull));
+        }
+        var export=tracked(actor,actor.namespace,"deposit.save.csv",List.of(Map.of("query",grouped),Map.of(),Map.of()));
+        var chunk=call(actor,actor.control,"deposit.resource.downloadChunk",List.of(export.get("resourceId"),0L,export.get("bytes")),null);
+        var csv=new String(Base64.getDecoder().decode((String)chunk.get("bytesBase64")),java.nio.charset.StandardCharsets.UTF_8);
+        var lines=csv.lines().toList();
+        assertEquals("label,n",lines.getFirst());
+        assertEquals(identity.stream().map(item->{
+            var data=ValueCodec.map(item.get("values"));
+            return data.get("label")+","+data.get("n");
+        }).toList(),lines.subList(1,lines.size()));
     }
 
     @Test void implicitQueryPagesResumeInsideAnObjectsBindings() {

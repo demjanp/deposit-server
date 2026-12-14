@@ -24,7 +24,7 @@ public final class QueryParser {
     record Syntax(String text) implements Expr {}
     record Parts(List<Expr> items) implements Expr {}
     record Property(String key) implements Expr {}
-    public record ParsedQuery(boolean distinct,List<Select> select,Expr where,List<Order> order) {}
+    public record ParsedQuery(boolean distinct,List<Select> select,Expr where,List<Ref> group,List<Order> order) {}
     private final Map<String,Syntax> locals=new HashMap<>();
     private int localCount;
     private static final Set<String> FUNCTIONS=Set.of(("""
@@ -90,8 +90,11 @@ public final class QueryParser {
                 fn=next().text;expect("(");d=take("DISTINCT");argument=expression();ref=argument instanceof Ref r?r:null;if(take(","))p=number().doubleValue();expect(")");expect("AS");alias=alias();
                 if(fn.equals("PERCENTILE")?(p==null||p<0||p>1):p!=null)throw invalid("Invalid aggregate argument");
             }else{ref=ref();if(take("AS"))alias=alias();}select.add(new Select(ref,fn,d,p,alias,argument));
-        }while(take(","));Expr where=take("WHERE")?expression():null;var order=new ArrayList<Order>();if(take("ORDER")){expect("BY");do{Ref ref=ref();boolean desc=take("DESC");if(!desc)take("ASC");order.add(new Order(ref,desc));}while(take(","));}
-        if(!peek().kind.equals("end"))throw invalid("Trailing query text at "+peek().offset);return new ParsedQuery(distinct,List.copyOf(select),where,List.copyOf(order));}
+        }while(take(","));Expr where=take("WHERE")?expression():null;
+        var group=new ArrayList<Ref>();
+        if(take("GROUP")){expect("BY");do{group.add(ref());}while(take(","));}
+        var order=new ArrayList<Order>();if(take("ORDER")){expect("BY");do{Ref ref=ref();boolean desc=take("DESC");if(!desc)take("ASC");order.add(new Order(ref,desc));}while(take(","));}
+        if(!peek().kind.equals("end"))throw invalid("Trailing query text at "+peek().offset);return new ParsedQuery(distinct,List.copyOf(select),where,List.copyOf(group),List.copyOf(order));}
     private Expr expression(){
         if(++depth>128)throw limit();
         try{return logical(0);}finally{depth--;}

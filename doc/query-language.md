@@ -72,6 +72,10 @@ SELECT Specimen.Code AS code ORDER BY code DESC
 
 Supported aggregates are `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `STDEV` and `PERCENTILE`. Aggregate results need aliases. `PERCENTILE` requires a numeric fraction from `0` to `1` as its second argument. `COLLECT` is a separate value stream, for example `SELECT COLLECT(Specimen.Mass) AS mass`.
 
+Without `GROUP BY`, an aggregate query groups on every ordinary selection. Use `GROUP BY` before `ORDER BY` to choose keys independently of the result columns, even without aggregates. For example, `SELECT Context.Code, COUNT(Specimen) AS specimens GROUP BY Context` keeps different Context Objects separate even when their codes match. Object keys use UUIDs. Descriptor keys include the value, type and presence, so a missing value and an explicit null form separate groups.
+
+When other selected values vary within a group, they all come from the same first matching binding in the server's internal UUID order. Grouped rows have no edit targets. Without `ORDER BY`, result order is unspecified.
+
 ## Names and binding
 
 Quote Class or Descriptor names containing spaces or special characters with double quotes. For example: `SELECT "Sample set"."Dry mass" AS mass`.

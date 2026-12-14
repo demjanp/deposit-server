@@ -10,6 +10,7 @@ import static deposit.service.query.QueryParser.*;
 /** Typed logical plan and parameterized relational core; no database access. */
 public final class QueryTranslator {
     public record Projection(Select item,Field field,String binding,String classId,String name,String type) {}
+    record GroupKey(String binding,Field field) {}
     public static final class QueryPlan {
         public final ParsedQuery parsed;public String cypher;
         public final Map<String,Object> parameters=new LinkedHashMap<>();
@@ -18,25 +19,21 @@ public final class QueryTranslator {
         public Expressions expressions;
         public final Map<Relation,String> relations=new IdentityHashMap<>();public final List<Integer> order=new ArrayList<>();
         private Routes routes;
-        private int rootRangePosition;
+        final List<GroupKey> groups=new ArrayList<>();
+        String aggregation;
         public boolean aggregate,collect;
         private List<Map<String,Object>> columns;
-        public List<Map<String,Object>> columns(){return columns;}
-        public ExecutionPlan executionPlan(){return executionPlan(null);}
-        public boolean canResumeByBinding() {
-            return routes!=null&&!aggregate&&!collect&&!parsed.distinct()&&order.isEmpty();
+        public List<Map<String,Object>> columns(){
+            if(columns==null)columns=projections.stream().map(p->Json.map("name",p.name,"type",p.type)).toList();
+            return columns;
         }
+        boolean global(){return aggregate&&groups.isEmpty()&&projections.stream().allMatch(p->p.item.function()!=null);}
+        public boolean grouped(){return aggregate||!groups.isEmpty();}
+        public ExecutionPlan executionPlan(){return new ExecutionPlan(cypher,parameters,bindings,fields,routes,expressions);}
         public List<String> deferredGeometryColumns() {
-            if(aggregate||collect||parsed.distinct()||expressions!=null&&expressions.fields().stream().anyMatch(f->f.type().equals("DGeometry")))
+            if(grouped()||collect||parsed.distinct()||expressions!=null&&expressions.fields().stream().anyMatch(f->f.type().equals("DGeometry")))
                 return List.of();
             return projections.stream().filter(p->p.type().equals("DGeometry")).map(Projection::name).toList();
-        }
-        public ExecutionPlan executionPlan(String resumeRoot) {
-            if(resumeRoot==null)return new ExecutionPlan(cypher,parameters,bindings,fields,routes,expressions);
-            var bound=new LinkedHashMap<>(parameters);
-            bound.put("resumeRoot",resumeRoot);
-            String resumed=cypher.substring(0,rootRangePosition)+" WITH o0 WHERE o0.id >= $resumeRoot"+cypher.substring(rootRangePosition);
-            return new ExecutionPlan(resumed,bound,bindings,fields,routes,expressions);
         }
         QueryPlan(ParsedQuery p){parsed=p;}
     }
@@ -150,7 +147,7 @@ public final class QueryTranslator {
         String variable=binding(key);
         var alternatives=resolve(source);
         boolean multi=source.name()==null;
-        if(ref.objectOnly()&&(source.ids()!=null||source.name()!=null||item.function()!=null)) {
+        if(ref.objectOnly()&&(source.ids()!=null||source.name()!=null)) {
             String name=ref.selector().name();
             project(item,null,variable,null,name==null?"OBJ":name,names);
             return;
@@ -173,12 +170,72 @@ public final class QueryTranslator {
     }
     private void project(Select s,Field f,String b,String classId,String defaultName,Set<String> names) {
         boolean allClasses=s.ref().objectOnly()&&s.ref().selector().name()==null&&s.ref().selector().ids()==null;
-        String name=s.alias()==null||allClasses&&s.function()==null?defaultName:s.alias();
+        String name=s.alias()==null||allClasses?defaultName:s.alias();
         if(!names.add(name))throw invalid("Duplicate output name: "+name);
         String type=f==null?"Object":f.type();
-        String fn=s.function();if(fn!=null){if(fn.equals("COLLECT")){if(f==null||plan.parsed.select().size()!=1||plan.parsed.distinct())throw invalid("COLLECT must be a standalone Descriptor projection");plan.collect=true;}
-                else {plan.aggregate=true;if(fn.equals("COUNT"))type="Integer";else {if(f==null)throw typeError("Aggregate requires a Descriptor");if(Set.of("SUM","AVG","STDEV","PERCENTILE").contains(fn)){if(!Set.of("Integer","Float").contains(type))throw typeError("Numeric aggregate requires numeric values");if(!fn.equals("SUM"))type="Float";}else if(!comparable(type))throw typeError("MIN/MAX requires a comparable type");}}}
         plan.projections.add(new Projection(s,f,b,classId,name,type));
+    }
+    private void aggregate(Select s,Set<String> names,List<String> returns,List<String> aggregates) {
+        if(!names.add(s.alias()))throw invalid("Duplicate output name: "+s.alias());
+        String fn=s.function(),column="a"+plan.projections.size();
+        Field field=s.ref()==null?null:descriptor(s.ref());
+        boolean object=s.ref()!=null&&s.ref().objectOnly()&&field==null;
+        String type=field!=null?field.type():expressionType(s.argument());
+        if(fn.equals("COLLECT")){
+            if(object||plan.parsed.select().size()!=1||plan.parsed.distinct()||!plan.parsed.group().isEmpty())
+                throw invalid("COLLECT must be a standalone value stream");
+            plan.collect=true;
+        }else{
+            plan.aggregate=true;
+            if(fn.equals("COUNT"))type="Integer";
+            else if(object)throw typeError("Expected a value aggregate argument");
+            else if(fn.equals("MIN")||fn.equals("MAX")){
+                if(type!=null&&!comparable(type))throw typeError("MIN/MAX requires a comparable type");
+            }else{
+                if(type!=null&&!Set.of("Integer","Float").contains(type))throw typeError("Numeric aggregate requires numeric values");
+                if(!fn.equals("SUM"))type="Float";
+            }
+            String name=switch(fn){case "PERCENTILE"->"percentileCont";case "STDEV"->"stDev";default->fn.toLowerCase(Locale.ROOT);};
+            aggregates.add(name+"("+(s.distinct()?"DISTINCT ":"")+"row."+column+
+                (s.percentile()==null?"":", "+s.percentile())+") AS "+column);
+        }
+        // Direct COLLECT returns the original portable cell, including typed collections.
+        if(!plan.collect||field==null)returns.add(render(s.argument())+" AS "+column);
+        plan.projections.add(new Projection(s,field,field==null?null:field.binding(),null,s.alias(),type));
+    }
+    private String expressionType(Expr expr) {
+        if(expr instanceof Literal l)return QueryValues.nativeType(l.value());
+        if(expr instanceof Parameter p)return QueryValues.nativeType(parameter(p));
+        if(expr instanceof Logic||expr instanceof Relation||expr instanceof Missing||expr instanceof Related)return "Boolean";
+        if(!(expr instanceof Parts parts)||!(parts.items().getFirst() instanceof Syntax head))return null;
+        var items=parts.items();
+        if(!items.getLast().equals(new Syntax(")")))return null;
+        if(head.text().equals("("))return items.size()==3?expressionType(items.get(1)):null;
+        return switch(head.text()){
+            case "tofloat(","tofloatornull(","sqrt(","round(","ceil(","ceiling(","floor(","log(","ln(","log10(",
+                 "exp(","pi(","e(","rand(","point.distance(","distance(","acos(","asin(","atan(","atan2(","cos(",
+                 "cosh(","cot(","coth(","degrees(","haversin(","radians(","sin(","sinh(","tan(","tanh(",
+                 "vector.similarity.cosine(","vector.similarity.euclidean(","vector_distance(","vector_norm(" -> "Float";
+            case "tointeger(","tointegerornull(","size(","length(","char_length(","character_length(","charlength(",
+                 "characterlength(","timestamp(","sign(","string.indexof(","coll.indexof(","vector_dimension_count(" -> "Integer";
+            case "tostring(","tostringornull(","tolower(","toupper(","lower(","upper(","trim(","ltrim(","rtrim(",
+                 "btrim(","replace(","substring(","left(","right(","valuetype(","randomuuid(","format(",
+                 "normalize(","string.join(","string.regexreplace(" -> "String";
+            case "toboolean(","tobooleanornull(","isempty(","isnan(","any(","all(","none(","single(",
+                 "allreduce(","point.withinbbox(" -> "Boolean";
+            case "date(","date.transaction(","date.statement(","date.realtime(","date.truncate(" -> "Date";
+            case "datetime(","datetime.transaction(","datetime.statement(","datetime.realtime(","datetime.truncate(",
+                 "datetime.fromepoch(","datetime.fromepochmillis(" -> "DateTime";
+            case "localdatetime(","localdatetime.transaction(","localdatetime.statement(","localdatetime.realtime(","localdatetime.truncate(" -> "LocalDateTime";
+            case "time(","time.transaction(","time.statement(","time.realtime(","time.truncate(" -> "Time";
+            case "localtime(","localtime.transaction(","localtime.statement(","localtime.realtime(","localtime.truncate(" -> "LocalTime";
+            case "duration(","duration.between(","duration.indays(","duration.inmonths(","duration.inseconds(" -> "Duration";
+            case "point(" -> "Point";
+            case "tobooleanlist(","tofloatlist(","tointegerlist(","tostringlist(","keys(","split(","range(","tail(",
+                 "coll.distinct(","coll.flatten(","coll.insert(","coll.remove(","coll.sort(" -> "List";
+            case "properties(" -> "DDict";
+            default -> null;
+        };
     }
     private QueryPlan translate(String namespace,Integer maxHops) {
         plan.parameters.put("namespaceId",namespace);
@@ -193,24 +250,21 @@ public final class QueryTranslator {
         var names=new HashSet<String>();
         var returns=new ArrayList<String>();
         returns.add("row.i AS i");
+        var aggregates=new ArrayList<String>();
         for(Select s:plan.parsed.select()){
-            if(s.function()!=null){
-                String argument=render(s.argument());
-                returns.add(argument+" AS a"+plan.projections.size());
-                if(s.ref()==null){
-                    if(!names.add(s.alias()))throw invalid("Duplicate output name: "+s.alias());
-                    if(s.function().equals("COLLECT")){
-                        if(plan.parsed.select().size()!=1||plan.parsed.distinct())throw invalid("COLLECT must be standalone");
-                        plan.collect=true;
-                    }else plan.aggregate=true;
-                    String type=s.function().equals("COUNT")?"Integer":"Float";
-                    plan.projections.add(new Projection(s,null,null,null,s.alias(),type));
-                    continue;
-                }
-            }
-            expand(s,names);
+            if(s.function()==null)expand(s,names);
+            else aggregate(s,names,returns,aggregates);
         }
-        plan.columns=plan.projections.stream().map(p->Json.map("name",p.name,"type",p.type)).toList();
+        for(Ref ref:plan.parsed.group()){
+            if(ref.allFields())throw invalid("Expected an Object or Descriptor group key");
+            Field field=descriptor(ref);
+            if(field==null&&!ref.objectOnly())throw invalid("Expected a Descriptor group key");
+            plan.groups.add(new GroupKey(field==null?binding(reference(ref.selector())):field.binding(),field));
+        }
+        if(plan.aggregate){
+            plan.aggregation="CYPHER 25 UNWIND $rows AS row RETURN "+(plan.global()?"":"row.g AS g, ")+
+                String.join(", ",aggregates);
+        }
         Expr where=plan.parsed.where();
         if(where!=null||returns.size()>1){
             String filter=where==null?"":" WITH row WHERE "+render(where);
@@ -231,7 +285,7 @@ public final class QueryTranslator {
                 }
             }
             if(found<0)throw invalid("ORDER BY must reference a selected item");
-            if(!comparable(plan.projections.get(found).type))throw typeError("Column is not orderable");
+            if(plan.projections.get(found).type!=null&&!comparable(plan.projections.get(found).type))throw typeError("Column is not orderable");
             plan.order.add(found);
         }
         if(!plan.relations.isEmpty()||explicitSet(where))validateConnectivity(where,plan.bindings.keySet());
@@ -245,7 +299,6 @@ public final class QueryTranslator {
         filters.forEach((field,value)->{
             if(objectVariables.contains(field.binding()))appendDescriptor(sql,field.binding(),field,value);
         });
-        plan.rootRangePosition=sql.length();
         returns=new ArrayList<>(objectVariables);
         for(var entry:plan.relations.entrySet())returns.add(relation(entry.getKey())+" AS "+entry.getValue());
         if(!used.equals(input.keySet()))throw invalid("Unreferenced query parameter");

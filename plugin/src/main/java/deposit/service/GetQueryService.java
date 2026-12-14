@@ -67,12 +67,9 @@ public final class GetQueryService extends BaseService {
         if(timer!=null)timer.cancel(false);
     }
 
-    private Stream<Row> execute(long offset,List<?> after,boolean deferGeometry) {
-        String root=after==null?null:(String)after.getFirst();
-        var bindings=repository.execute(plan.executionPlan(root),this::checkLive,deferGeometry);
-        // The root range retains the boundary root so a page can end inside its combinations.
-        if(after!=null)bindings=bindings.dropWhile(binding->!binding.ids().equals(after)).skip(1);
-        return new QueryExecution(plan,this::checkLive).execute(bindings,after==null?offset:0);
+    private Stream<Row> execute(long offset,boolean deferGeometry) {
+        var bindings=repository.execute(plan.executionPlan(),this::checkLive,deferGeometry);
+        return new QueryExecution(plan,repository,this::checkLive).execute(bindings,offset);
     }
     private Map<String,Object> values(Row row,boolean portable) {
         var data=new LinkedHashMap<String,Object>();
@@ -97,7 +94,7 @@ public final class GetQueryService extends BaseService {
     private Map<String,Integer> targetBindings() {
         var indices=new HashMap<String,Integer>();
         for(String binding:plan.bindings.keySet())indices.put(binding,indices.size());
-        if(plan.aggregate||plan.collect)indices.clear();
+        if(plan.grouped()||plan.collect)indices.clear();
         else if(plan.parsed.distinct()) {
             var objects=new HashSet<String>();
             for(var p:plan.projections)if(p.field()==null)objects.add(p.binding());
@@ -157,7 +154,7 @@ public final class GetQueryService extends BaseService {
         startRead(request,false,pinnedRevision);
         prepare(request);
         try {
-            var source=execute(0,null,false);
+            var source=execute(0,false);
             var iterator=source.iterator();
             return StreamSupport.stream(new Spliterators.AbstractSpliterator<QueryRowResult>(Long.MAX_VALUE,Spliterator.ORDERED){
                 @Override public boolean tryAdvance(Consumer<? super QueryRowResult> consumer) {
@@ -201,7 +198,6 @@ public final class GetQueryService extends BaseService {
         logical.remove("pageSize");
         logical.remove("cursor");
         long offset=0;
-        List<?> after=null;
         if(request.containsKey("cursor")) {
             var cursor=CursorCodec.decode(c,string(request.get("cursor")));
             if(!c.namespaceId.equals(cursor.get("scope")))c.fail("SCOPE_MISMATCH","Cursor belongs to another Namespace");
@@ -219,26 +215,22 @@ public final class GetQueryService extends BaseService {
             }
             offset=((Number)cursor.get("offset")).longValue();
             if(offset<0)c.fail("VALIDATION_FAILED","Invalid cursor offset");
-            if(cursor.get("after") instanceof List<?> ids)after=ids;
         }
         String hash=Json.hash(Json.write(logical));
         prepare(logical);
         try {
-            if(!plan.canResumeByBinding())after=null;
             var bindings=targetBindings();
             var geometryColumns=plan.deferredGeometryColumns();
             var rows=new ArrayList<Map<String,Object>>();
             var geometryRows=new ArrayList<Map<String,Object>>();
-            List<String> lastBinding=null;
             boolean more;
-            try(var stream=execute(offset,after,!geometryColumns.isEmpty())) {
+            try(var stream=execute(offset,!geometryColumns.isEmpty())) {
                 var iterator=stream.iterator();
                 while(rows.size()<size&&iterator.hasNext()) {
                     var row=iterator.next();
                     var values=values(row,true);
                     rows.add(Json.map("values",values,"presence",presence(row),"targets",targets(row,bindings)));
                     if(!geometryColumns.isEmpty())geometryRows.add(values);
-                    lastBinding=row.ids();
                 }
                 more=iterator.hasNext();
             }
@@ -247,7 +239,6 @@ public final class GetQueryService extends BaseService {
             if(more) {
                 var cursor=Json.map("scope",c.namespaceId,"actor",c.actorId,"hash",hash,
                     "revision",c.revision,"offset",offset+rows.size());
-                if(plan.canResumeByBinding())cursor.put("after",lastBinding);
                 meta.put("nextCursor",CursorCodec.encode(c,cursor));
             }
             var data=Json.map("columns",plan.columns(),"rows",rows,"revision",c.revision);

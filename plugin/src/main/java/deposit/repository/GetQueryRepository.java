@@ -132,13 +132,29 @@ public final class GetQueryRepository {
                 matches[index]=new Binding(b.objects(),b.classes(),b.field(),values,b.ids());
             }
         }catch(QueryExecutionException failure){
-            String status=failure.getStatusCode();
-            if(status.endsWith("ArithmeticError"))throw ExceptionHandler.fail("LIMIT_EXCEEDED","Expression arithmetic error");
-            if(status.endsWith("TypeError")||failure.getMessage().contains("Type mismatch"))
-                throw ExceptionHandler.fail("TYPE_CONFLICT","Incompatible expression types");
-            throw ExceptionHandler.fail("VALIDATION_FAILED","Invalid Cypher expression");
+            throw expressionError(failure);
         }
         return Arrays.stream(matches).filter(Objects::nonNull).toList();
+    }
+    public Map<String,Map<String,Object>> aggregate(String cypher,List<Map<String,Object>> rows,Runnable check){
+        var groups=new HashMap<String,Map<String,Object>>();
+        try(var result=tx.execute(cypher,Map.of("rows",rows))){
+            while(result.hasNext()){
+                check.run();
+                var values=result.next();
+                groups.put((String)values.getOrDefault("g",""),values);
+            }
+        }catch(QueryExecutionException failure){
+            throw expressionError(failure);
+        }
+        return groups;
+    }
+    private RuntimeException expressionError(QueryExecutionException failure){
+        String status=failure.getStatusCode();
+        if(status.endsWith("ArithmeticError"))return ExceptionHandler.fail("LIMIT_EXCEEDED","Expression arithmetic error");
+        if(status.endsWith("TypeError")||failure.getMessage().contains("Type mismatch"))
+            return ExceptionHandler.fail("TYPE_CONFLICT","Incompatible expression types");
+        return ExceptionHandler.fail("VALIDATION_FAILED","Invalid Cypher expression");
     }
     private final class ImplicitTraversal {
         private final Runnable check;
