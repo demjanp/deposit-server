@@ -17,6 +17,11 @@ class QueryTest {
     @Test void explicitPathsAcceptDepthAbovePreviousCap(){
         var relation=(QueryParser.Relation)QueryParser.parse("SELECT A WHERE A-*1..25->B").where();
         assertEquals(25,relation.max());
+        var related=(QueryParser.Related)QueryParser.parse("SELECT A WHERE RELATED(A,B,'*',25)").where();
+        assertEquals(25,related.max());
+        for(String bound:List.of("0","-1","1.5","2147483648","$depth"))
+            assertThrows(ExceptionHandler.DepositException.class,
+                ()->QueryParser.parse("SELECT A WHERE RELATED(A,B,'link',"+bound+")"),bound);
     }
     @Test void scopeAndConnectivity(){var p=plan("SELECT A.Code WHERE A-r->B AND A-s->B",Map.of());System.out.println("Query generated Cypher: "+p.cypher+" parameters="+p.parameters);assertEquals(1,p.bindings.size());assertEquals(2,p.relations.size());assertThrows(ExceptionHandler.DepositException.class,()->plan("SELECT A,B WHERE A-r->B OR A.Code='x'",Map.of()));assertEquals(2,plan("SELECT A AS a, A AS b WHERE a-r->b",Map.of()).bindings.size());}
     @Test void implicitPathsUseClassRoutesAndFilterTheRootBeforeExpansion() {

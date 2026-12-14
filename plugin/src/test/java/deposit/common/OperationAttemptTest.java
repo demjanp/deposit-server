@@ -525,6 +525,39 @@ class OperationAttemptTest {
         assertEquals(2,queryRows(actor,"SELECT Area.Name, Find.Name WHERE Area-link->Find AND Area.Name = Find.Name").size());
         assertEquals(1,queryRows(actor,"SELECT Area.Name WHERE Find IS NULL AND Find.Name IS MISSING").size());
         assertCypherError("VALIDATION_FAILED",()->queryRows(actor,"SELECT Area, Find WHERE RELATED(Area,Find,'link') OR true"));
+
+        Object d=queryObject(actor,"Area","d");
+        connect(actor,a,b);
+        connect(actor,b,c);
+        String participants="SELECT Area.Name WHERE RELATED(Area,Area,'link'";
+        for(String suffix:List.of(")",",2)"))
+            assertEquals(List.of("a","b","c"),queryRows(actor,participants+suffix+" ORDER BY Area.Name").stream()
+                .map(row->ValueCodec.map(row.get("values")).get("Area.Name")).toList());
+        assertEquals(List.of("d"),queryRows(actor,"SELECT Area.Name WHERE NOT RELATED(Area,Area,'*',2)").stream()
+            .map(row->ValueCodec.map(row.get("values")).get("Area.Name")).toList());
+        assertTrue(queryRows(actor,"SELECT Area WHERE Area-link->Area").isEmpty());
+        assertTrue(queryRows(actor,"SELECT Area AS u WHERE RELATED(u,u,'link')").isEmpty());
+        assertEquals(2,queryRows(actor,"SELECT Area AS u, Area AS v WHERE RELATED(u,v,'link')").size());
+
+        String bounded=query.replace("'link')","'link',2)");
+        var chain=Map.<String,Object>of("left",List.of(a,a,b),"right",List.of(c));
+        assertEquals(List.of(),queryPage(actor,query,chain,Map.of()).get("rows"));
+        assertEquals(1,((List<?>)queryPage(actor,bounded,chain,Map.of()).get("rows")).size());
+        for(var pair:List.of(List.of(List.of(c),List.of(a)),List.of(List.of(a),List.of(a)),
+                List.of(List.of(a,d),List.of(c)),List.of(List.of(a),List.of(c,d)),
+                List.of(List.of(a,UUID.randomUUID().toString()),List.of(c))))
+            assertEquals(List.of(),queryPage(actor,bounded,Map.of("left",pair.getFirst(),"right",pair.getLast()),Map.of()).get("rows"));
+        tracked(actor,actor.namespace,"deposit.create.relationship",List.of(c,x,"other",Map.of()));
+        var mixed=Map.<String,Object>of("left",b,"right",x);
+        String wildcard=bounded.replace("'link'","'*'");
+        assertEquals(List.of(),queryPage(actor,bounded,mixed,Map.of()).get("rows"));
+        assertEquals(1,((List<?>)queryPage(actor,wildcard,mixed,Map.of()).get("rows")).size());
+        assertEquals(List.of(),queryPage(other,"SELECT Other WHERE RELATED($left,$right,'*',2)",mixed,Map.of()).get("rows"));
+        connect(actor,x,d);
+        assertEquals(3,queryRows(actor,"SELECT Area WHERE RELATED(Area,Area,'*')").size());
+        assertEquals(4,queryRows(actor,"SELECT Area WHERE RELATED(Area,Area,'*',2)").size());
+        connect(actor,b,a);
+        assertEquals(1,((List<?>)queryPage(actor,bounded,Map.of("left",a,"right",a),Map.of()).get("rows")).size());
     }
 
     @Test void correlatedQueryBranchesRetainTheirFeature() {

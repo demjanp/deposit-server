@@ -16,7 +16,7 @@ public final class QueryParser {
     public interface Expr {}
     public record Logic(String op,Expr left,Expr right) implements Expr {}
     public record Relation(Selector left,Selector right,String label,int min,int max,int direction) implements Expr {}
-    public record Related(Expr left,Expr right,String label) implements Expr {}
+    public record Related(Expr left,Expr right,String label,int max) implements Expr {}
     public record Missing(Ref ref,boolean negated) implements Expr {}
     public record Parameter(String name) implements Expr {}
     public record Literal(Object value) implements Expr {}
@@ -253,8 +253,10 @@ public final class QueryParser {
             Expr a=endpoint();expect(",");Expr b=endpoint();expect(",");
             if(!peek().kind.equals("string"))throw invalid("Expected relationship label");
             String label=next().text;
+            int max=take(",")?hop():1;
+            if(max<1)throw invalid("Path bounds must be positive and ordered");
             expect(")");
-            return new Related(a,b,label);
+            return new Related(a,b,label,max);
         }
         boolean obj=is("OBJ")&&tokens.get(at+1).text.equals("(");
         if(!obj&&peek().kind.equals("id")){

@@ -293,7 +293,7 @@ public final class QueryTranslator {
 
         var sql=new StringBuilder("CYPHER 25");
         var objectVariables=plan.routes==null?List.copyOf(plan.bindings.keySet()):List.of("o0");
-        for(String variable:objectVariables)appendMembership(sql,variable,plan.bindings.get(variable));
+        for(String variable:objectVariables)appendMembership(sql,variable,plan.bindings.get(variable),this::param);
         var filters=new LinkedHashMap<Field,Object>();
         collectRequiredEqualities(plan.parsed.where(),filters);
         filters.forEach((field,value)->{
@@ -307,13 +307,13 @@ public final class QueryTranslator {
         plan.cypher=sql.toString();
         return plan;
     }
-    private void appendMembership(StringBuilder sql,String variable,Selection selection) {
+    private void appendMembership(StringBuilder sql,String variable,Selection selection,Function<Object,String> bind) {
         String clazz="c"+count++;
         sql.append(" MATCH (scope:Namespace {id:$namespaceId})-[:CONTAINS]->(").append(variable)
             .append(":Object:DepositLive {namespaceId:$namespaceId})-[:MEMBER_OF {namespaceId:$namespaceId}]->(")
             .append(clazz).append(":Class:DepositLive {namespaceId:$namespaceId})<-[:CONTAINS]-(scope)")
-            .append(" WHERE ").append(clazz).append(".id IN ").append(param(selection.classIds()));
-        if(selection.objectIds()!=null)sql.append(" AND ").append(variable).append(".id IN ").append(param(List.copyOf(selection.objectIds())));
+            .append(" WHERE ").append(clazz).append(".id IN ").append(bind.apply(selection.classIds()));
+        if(selection.objectIds()!=null)sql.append(" AND ").append(variable).append(".id IN ").append(bind.apply(List.copyOf(selection.objectIds())));
     }
     private void collectRequiredEqualities(Expr expr,Map<Field,Object> filters) {
         if(expr instanceof Logic logic&&logic.op().equals("AND")) {
@@ -462,22 +462,28 @@ public final class QueryTranslator {
         return items.stream().map(this::render).collect(java.util.stream.Collectors.joining(" "));
     }
     private String related(Related related) {
+        String label=related.label().equals("*")?null:data(related.label());
+        if(related.left() instanceof Ref ref&&ref.equals(related.right())&&ref.objectOnly()
+                &&ref.selector().name()!=null&&!scalars.containsKey(ref.selector().name())
+                &&!aliases.containsKey(reference(ref.selector()))) {
+            String current=binding(ref.selector());
+            var partner=new StringBuilder("EXISTS {");
+            appendMembership(partner,"b",plan.bindings.get(current),this::data);
+            // Reverse the entire path for incoming matches, never individual hops.
+            return "("+partner+path("a","b",1,related.max(),1,label)+" AND a.id=row."+current+" } OR "+
+                partner+path("a","b",1,related.max(),-1,label)+" AND a.id=row."+current+" })";
+        }
         String left=render(related.left()),right=render(related.right());
-        String label=data(related.label());
+        String match="MATCH (scope:Namespace {id:$namespaceId})"+path("a","b",1,related.max(),1,label);
         // List addition lifts a UUID to a singleton and leaves a list intact. Evaluate each side once.
         return "all(pair IN [[coalesce([] + ("+left+"), []), coalesce([] + ("+right+"), [])]] WHERE "+
             "size(pair[0]) > 0 AND size(pair[1]) > 0 AND "+
-            coverage(0,label)+" AND "+coverage(1,label)+")";
+            coverage(0,match)+" AND "+coverage(1,match)+")";
     }
-    private String coverage(int side,String label) {
+    private String coverage(int side,String match) {
         String a=side==0?"a":"b",b=side==0?"b":"a";
-        return "all(member IN pair["+side+"] WHERE EXISTS { "+
-            "MATCH (ns:Namespace {id:$namespaceId})-[:CONTAINS]->(a:Object:DepositLive {namespaceId:$namespaceId})"+
-            "-[:RELATED_TO {namespaceId:$namespaceId,label:"+label+"}]->(b:Object:DepositLive {namespaceId:$namespaceId})"+
-            "<-[:CONTAINS]-(ns) "+
-            "MATCH (a)-[:MEMBER_OF {namespaceId:$namespaceId}]->(:Class:DepositLive {namespaceId:$namespaceId})<-[:CONTAINS]-(ns) "+
-            "MATCH (b)-[:MEMBER_OF {namespaceId:$namespaceId}]->(:Class:DepositLive {namespaceId:$namespaceId})<-[:CONTAINS]-(ns) "+
-            "WHERE "+a+".id = member AND "+b+".id IN pair["+(1-side)+"] })";
+        return "all(member IN pair["+side+"] WHERE EXISTS { "+match+
+            " AND "+a+".id = member AND "+b+".id IN pair["+(1-side)+"] })";
     }
     private String outer(Selector ref){return variables.get(reference(ref));}
     private String endpoint(Selector ref,Map<Selector,String> locals) {
@@ -487,18 +493,22 @@ public final class QueryTranslator {
     private String relation(Relation r) {
         var locals=new LinkedHashMap<Selector,String>();
         String a=endpoint(r.left(),locals),b=endpoint(r.right(),locals);
-        String path="p"+count++,left=r.direction()<0?"<-":"-",right=r.direction()>0?"->":"-";
         var s=new StringBuilder("EXISTS {");
-        locals.forEach((ref,variable)->appendMembership(s,variable,selection(ref,resolve(ref).values())));
+        locals.forEach((ref,variable)->appendMembership(s,variable,selection(ref,resolve(ref).values()),this::param));
+        return s+path(a,b,r.min(),r.max(),r.direction(),r.label()==null?null:param(r.label()))+" }";
+    }
+    private String path(String a,String b,int min,int max,int direction,String label) {
+        String path="p"+count++,left=direction<0?"<-":"-",right=direction>0?"->":"-";
+        var s=new StringBuilder();
         s.append(" MATCH ").append(path).append("=(").append(a).append(")").append(left)
-            .append("[:RELATED_TO*").append(r.min()).append("..").append(r.max()).append("]")
+            .append("[:RELATED_TO*").append(min).append("..").append(max).append("]")
             .append(right).append("(").append(b).append(")")
             .append(" WHERE all(x IN nodes(").append(path).append(") WHERE x:Object AND x:DepositLive AND x.namespaceId=$namespaceId")
             .append(" AND EXISTS { MATCH (scope)-[:CONTAINS]->(x)-[:MEMBER_OF {namespaceId:$namespaceId}]->")
             .append("(:Class:DepositLive {namespaceId:$namespaceId})<-[:CONTAINS]-(scope) })")
             .append(" AND all(e IN relationships(").append(path).append(") WHERE e.namespaceId=$namespaceId");
-        if(r.label()!=null)s.append(" AND e.label=").append(param(r.label()));
-        return s.append(") }").toString();
+        if(label!=null)s.append(" AND e.label=").append(label);
+        return s.append(")").toString();
     }
     private String object(Expr e){
         if(e instanceof Parts p&&p.items().size()==3&&p.items().getFirst().equals(new Syntax("["))
@@ -507,10 +517,12 @@ public final class QueryTranslator {
     }
     private boolean explicitSet(Expr e){
         if(e instanceof Logic l)return explicitSet(l.left())||explicitSet(l.right());
-        return e instanceof Related r&&object(r.left())!=null&&object(r.right())!=null;
+        if(!(e instanceof Related r))return false;
+        String a=object(r.left()),b=object(r.right());
+        return a!=null&&b!=null&&!a.equals(b);
     }
     private List<Set<String>> alternatives(Expr e){return alternatives(e,false);}
-    private List<Set<String>> alternatives(Expr e,boolean negated){check.run();if(e instanceof Related r){String a=object(r.left()),b=object(r.right());return List.of(a==null||b==null?Set.of():Set.of(a+"\u0000"+b));}if(e instanceof Relation r){String a=outer(r.left()),b=outer(r.right());return List.of(a==null||b==null?Set.of():Set.of(a+"\u0000"+b));}if(e instanceof Logic l){if(l.op().equals("NOT"))return alternatives(l.left(),!negated);var a=alternatives(l.left(),negated);var b=alternatives(l.right(),negated);var result=new ArrayList<Set<String>>();if(l.op().equals("XOR")||l.op().equals(negated?"AND":"OR")){result.addAll(a);result.addAll(b);if(result.size()>4096)throw ExceptionHandler.fail("LIMIT_EXCEEDED","Query Boolean planning complexity exceeded");}else for(var x:a)for(var y:b){check.run();var set=new HashSet<>(x);set.addAll(y);result.add(set);if(result.size()>4096)throw ExceptionHandler.fail("LIMIT_EXCEEDED","Query Boolean planning complexity exceeded");}return result;}return List.of(Set.of());}
+    private List<Set<String>> alternatives(Expr e,boolean negated){check.run();if(e instanceof Related r){String a=object(r.left()),b=object(r.right());return List.of(a==null||b==null||a.equals(b)?Set.of():Set.of(a+"\u0000"+b));}if(e instanceof Relation r){String a=outer(r.left()),b=outer(r.right());return List.of(a==null||b==null?Set.of():Set.of(a+"\u0000"+b));}if(e instanceof Logic l){if(l.op().equals("NOT"))return alternatives(l.left(),!negated);var a=alternatives(l.left(),negated);var b=alternatives(l.right(),negated);var result=new ArrayList<Set<String>>();if(l.op().equals("XOR")||l.op().equals(negated?"AND":"OR")){result.addAll(a);result.addAll(b);if(result.size()>4096)throw ExceptionHandler.fail("LIMIT_EXCEEDED","Query Boolean planning complexity exceeded");}else for(var x:a)for(var y:b){check.run();var set=new HashSet<>(x);set.addAll(y);result.add(set);if(result.size()>4096)throw ExceptionHandler.fail("LIMIT_EXCEEDED","Query Boolean planning complexity exceeded");}return result;}return List.of(Set.of());}
     private void validateConnectivity(Expr e,Set<String> bindings){for(var edges:alternatives(e)){var reached=new HashSet<String>();reached.add(bindings.iterator().next());boolean changed;do{changed=false;for(String edge:edges){String[] pair=edge.split("\u0000",-1);if(reached.contains(pair[0])||reached.contains(pair[1])){changed|=reached.add(pair[0]);changed|=reached.add(pair[1]);}}}while(changed);if(!reached.containsAll(bindings))throw invalid("Disconnected outer bindings in Boolean alternative");}}
     public static boolean comparable(String type){return !Set.of("List","DDict","Point","DGeometry","DResource").contains(type);}
     public static RuntimeException typeError(String message){return ExceptionHandler.fail("TYPE_CONFLICT",message);}
